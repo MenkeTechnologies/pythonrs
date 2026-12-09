@@ -1179,6 +1179,9 @@ impl Compiler {
                 self.compile_expr(b, recv)?;
                 self.compile_assign(b, &Expr::Name(rt.clone()))?;
                 let lval = Expr::Attribute(Box::new(Expr::Name(rt.clone())), attr.clone());
+                // The rebuilt target keeps the original's span, so a failing
+                // load or store carets `recv.attr` as CPython does.
+                let lval = Expr::Spanned(Box::new(lval), target.span());
                 b.emit(Op::LoadInt(tag), 0);
                 self.compile_expr(b, &lval)?;
                 self.compile_expr(b, value)?;
@@ -1200,6 +1203,7 @@ impl Compiler {
                     Box::new(Expr::Name(rt.clone())),
                     Box::new(Expr::Name(it.clone())),
                 );
+                let lval = Expr::Spanned(Box::new(lval), target.span());
                 b.emit(Op::LoadInt(tag), 0);
                 self.compile_expr(b, &lval)?;
                 self.compile_expr(b, value)?;
@@ -3287,7 +3291,9 @@ impl Compiler {
                     if self.fn_slots.contains_key(n) && !self.fn_slots_bound.contains(n) {
                         self.name_const(b, n);
                         b.emit(Op::Swap, 0);
-                        b.emit(Op::CallBuiltin(ops::CHECK_BOUND, 2), self.cur_line);
+                        // CPython carets the name (`LOAD_FAST_CHECK`'s location).
+                        let idx = b.emit(Op::CallBuiltin(ops::CHECK_BOUND, 2), self.cur_line);
+                        self.record_span(idx);
                     }
                 } else {
                     self.name_const(b, n);
