@@ -2772,3 +2772,25 @@ Point(1)
 # ── an uncaught KeyboardInterrupt ends the process by SIGINT ─────────────────
 print('before')
 raise KeyboardInterrupt
+#==#
+# ── input(): EOFError at end of input, sys.stdin reassignment, one \n dropped ─
+import io, sys
+try:
+    input()
+except EOFError as e:
+    print('EOFError', e)
+sys.stdin = io.StringIO('a\r\nb\n\nlast')
+lines = []
+while True:
+    try:
+        lines.append(input())
+    except EOFError:
+        break
+print(lines)
+#==#
+# ── stdin keeps \r\n and a lone \r (newline="\n" outside Windows) ────────────
+import subprocess, sys
+r = subprocess.run([sys.executable, "-c", "import sys; print(repr(sys.stdin.readline()), sys.stdin.readlines())"], input=b"a\r\nb\rc\r\nd", capture_output=True)
+print(r.stdout.decode(), r.returncode)
+r = subprocess.run([sys.executable, "-c", "raise KeyboardInterrupt"], capture_output=True)
+print(r.returncode)

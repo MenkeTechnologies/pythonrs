@@ -9,6 +9,17 @@ fixed. Every line below was re-checked against the **default-build** binary
 written.
 
 ## Implemented (previously listed here as gaps)
+- **`input()` at end of input raises `EOFError`.** An empty read returned `''`,
+  so the usual `while True: try: input() except EOFError: break` loop never
+  ended on piped input. `PyFile_GetLine`'s rules now apply: an empty read is
+  `EOFError: EOF when reading a line`, exactly one trailing `\n` is dropped
+  (a `\r` stays), and a reassigned `sys.stdin` (`io.StringIO`, a wrapper) is
+  read through its own `readline()`, whose non-`str` result is the
+  `TypeError` CPython 3.15 words as `R.readline() must return a str, not int`.
+- **`sys.stdin` does not translate newlines.** The standard streams applied
+  universal newlines, so `a\r\nb\rc` came back as three `\n` lines.
+  `create_stdio` opens them with `newline="\n"` outside Windows: `\r\n` and a
+  lone `\r` reach `readline()`, `readlines()`, iteration and `read()` as sent.
 - **An uncaught `KeyboardInterrupt` ends the process by `SIGINT`.** It exited
   with status 1. `Py_RunMain` notes an uncaught `KeyboardInterrupt` (or
   subclass — not one inside an exception group) and, after finalization, runs
