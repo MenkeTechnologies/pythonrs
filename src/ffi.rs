@@ -4500,7 +4500,7 @@ fn format_tb_text(py: Python, tb: &Bound<PyAny>) -> Option<String> {
             .and_then(|summary| summary.call_method("format", (), Some(&kwargs)))
             .and_then(|lines| lines.extract::<Vec<String>>());
         if let Ok(lines) = coloured {
-            return Some(lines.concat());
+            return Some(without_mirror_frames(lines));
         }
     }
     let lines: Vec<String> = traceback
@@ -4509,7 +4509,23 @@ fn format_tb_text(py: Python, tb: &Bound<PyAny>) -> Option<String> {
         .ok()?
         .extract()
         .ok()?;
-    Some(lines.concat())
+    Some(without_mirror_frames(lines))
+}
+
+/// The formatted frames joined, less those of the `_pyrs_mirror` helper
+/// ([`mirror_helper`]). A mirror's metaclass `__call__` is a pythonrs
+/// implementation detail standing between CPython code and the native class it
+/// constructs (`P()` on a `@dataclass` class), not a frame of the program, so a
+/// traceback through it reads as CPython's: the caller's frame, then the error.
+/// Each entry `format_tb` returns is one frame, its `File "…"` line first.
+fn without_mirror_frames(lines: Vec<String>) -> String {
+    lines
+        .into_iter()
+        .filter(|entry| {
+            let head = entry.lines().next().unwrap_or("");
+            !(head.trim_start().starts_with("File") && head.contains("_pyrs_mirror.py"))
+        })
+        .collect()
 }
 
 /// CPython's rendering (`traceback.format_tb`) of the traceback chain at ffi
