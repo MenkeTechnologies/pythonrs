@@ -9,6 +9,29 @@ fixed. Every line below was re-checked against the **default-build** binary
 written.
 
 ## Implemented (previously listed here as gaps)
+- **An uncaught `KeyboardInterrupt` ends the process by `SIGINT`.** It exited
+  with status 1. `Py_RunMain` notes an uncaught `KeyboardInterrupt` (or
+  subclass — not one inside an exception group) and, after finalization, runs
+  `exit_sigint`: `SIGINT` back to `SIG_DFL`, then `kill(getpid(), SIGINT)`, so a
+  shell sees status 130 and `subprocess` sees `-2`. The binary now does the
+  same; `RunReport` carries the flag and an exit code of 130 for an embedder.
+- **`del` of a name follows the compiler's scope.** `del x` in a function makes
+  `x` local (`DELETE_FAST`), so an unbound one is `UnboundLocalError` and a
+  module global of the same name is left alone — it was a `NameError`, and the
+  global was deleted. `nonlocal x; del x` (`DELETE_DEREF`) empties the
+  enclosing function's binding, so its next read is `UnboundLocalError`; it
+  raised `NameError` without deleting anything.
+- **Caret anchors on an unbound local and on augmented targets.** A read of a
+  local the compiler cannot prove bound (`total += 1` before `total = 0`) raised
+  `UnboundLocalError` with no caret line under the name; `d['k'] += 1` and
+  `a.n += 1` raised `KeyError`/`AttributeError` with none under `d['k']`
+  (`~^^^^^`) or `a.n` (`^^^`). The bound check and the rebuilt augmented target
+  now carry the source node's span.
+- **No `_pyrs_mirror.py` frame in a traceback.** A `@dataclass` (or any class
+  CPython code hands back as a mirror) constructed with bad arguments showed
+  the mirror metaclass's `__call__` frame between the caller and the error;
+  `format_tb` entries of that helper module are dropped from the rendered
+  CPython segment.
 - **3.15 diagnostics for conversion slots, spreads and `%` formatting.**
   Measured against `/opt/homebrew/bin/python3` (3.15.2) with
   `tests/parity.rs` and `parity-fuzz --stderr`. A user dunder returning the
@@ -3190,6 +3213,18 @@ written.
 pythonrs is a fusevm frontend and does not modify the VM crate. These are costs
 measured inside it, recorded so the next round does not re-derive them.
 
+- **No asynchronous signal delivery between bytecodes.** CPython's eval loop
+  checks `eval_breaker` at every backward jump and call, so `SIGINT` raises
+  `KeyboardInterrupt` inside `while True: i += 1` and a `signal.signal`
+  handler runs at the next instruction. fusevm's dispatch loop and its JIT'd
+  loops have no poll point a host can hook, so pythonrs leaves `SIGINT` at its
+  default disposition (Ctrl-C ends the process, status 130, with no
+  `except KeyboardInterrupt:` handler or `finally` run) and `_signal` records
+  handlers without invoking them (`src/stdlib/pysignal.rs`). Closing it needs a
+  VM-level interrupt flag — e.g. `VM::set_interrupt(&'static AtomicBool)` —
+  polled at backward `Jump*` and call ops (and in JIT-compiled loop back-edges),
+  which, when set, halts the run with a host-visible status the frontend maps
+  to running the Python-level handler.
 - **The block-JIT eligibility answer is thrown away on every call.** fusevm
   caches it per VM (`VM::block_eligible_cached`, vm.rs:258-264) precisely to
   avoid a thread-local `HashMap` probe per run — but `VM::reset` clears that

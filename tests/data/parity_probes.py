@@ -2711,3 +2711,64 @@ refuse(10)
 print(sys.getrecursionlimit())
 sys.setrecursionlimit(3000)
 print(sys.getrecursionlimit(), depth(2500))
+#==#
+# ── del of a name: DELETE_FAST / DELETE_DEREF / DELETE_GLOBAL scoping ────────
+x = 'module'
+def del_unbound():
+    try:
+        del x
+    except NameError as e:
+        print(type(e).__name__)
+del_unbound()
+print(x)
+def del_cell():
+    v = 1
+    def inner():
+        nonlocal v
+        del v
+    inner()
+    try:
+        return v
+    except NameError as e:
+        return type(e).__name__
+print(del_cell())
+def del_global():
+    global x
+    del x
+del_global()
+print('x' in globals())
+class C:
+    y = 1
+    del y
+    try:
+        del y
+    except NameError as e:
+        print(type(e).__name__)
+#==#
+# ── an unbound local read carets the name ────────────────────────────────────
+def counter():
+    total += 1
+    total = 0
+counter()
+#==#
+# ── an augmented subscript target carets the subscript ───────────────────────
+d = {}
+d['k'] += 1
+#==#
+# ── an augmented attribute target carets recv.attr ───────────────────────────
+class A:
+    pass
+a = A()
+a.n += 1
+#==#
+# ── a @dataclass constructor error shows no bridge frame ─────────────────────
+from dataclasses import dataclass
+@dataclass
+class Point:
+    x: int
+    y: int
+Point(1)
+#==#
+# ── an uncaught KeyboardInterrupt ends the process by SIGINT ─────────────────
+print('before')
+raise KeyboardInterrupt
