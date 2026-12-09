@@ -97,7 +97,7 @@ fn new_textiowrapper(
         readable,
         writable,
         encoding,
-        newline.is_none(),
+        host::Newline::from_arg(newline.as_deref()),
     ))
 }
 

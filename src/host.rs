@@ -1912,11 +1912,138 @@ pub enum IoCell {
         /// argument on the floor and always use UTF-8, so a latin-1 write
         /// produced two bytes where CPython produces one.
         encoding: TextEncoding,
-        /// `newline=None` (the default): translate `\r\n` and a lone `\r` to
-        /// `\n` on read, as CPython's universal newlines do. `newline=''` and an
-        /// explicit terminator both leave the bytes alone.
-        newline_translate: bool,
+        /// The `newline=` a text handle was opened with: which byte sequences
+        /// end a line on read, whether they are translated, and what a written
+        /// `\n` becomes (see [`Newline`]).
+        newline: Newline,
+        /// A byte read to look past a `\r` (is it `\r\n`?) that turned out to
+        /// start the next line. The next read takes it first; `tell` and `seek`
+        /// account for it.
+        pushback: Option<u8>,
+        /// `IncrementalNewlineDecoder.seennl`: which line endings the decoder
+        /// has seen, for `f.newlines` (universal and `newline=''` handles only).
+        seen_nl: u8,
+        /// The decoder's view of the file: it is fed `_CHUNK_SIZE` blocks from
+        /// `chunk_base` on, and every block up to `scanned_to` has been fed (so
+        /// counted in `seen_nl`). A seek restarts both.
+        chunk_base: u64,
+        scanned_to: u64,
     },
+}
+
+/// The `newline=` argument of a text handle (`_io.TextIOWrapper`).
+///
+/// | value  | a line ends at        | read translates to `\n` | a written `\n` becomes |
+/// |--------|-----------------------|-------------------------|------------------------|
+/// | `None` | `\n`, `\r\n`, `\r`    | yes                     | `os.linesep`           |
+/// | `''`   | `\n`, `\r\n`, `\r`    | no                      | `\n`                   |
+/// | `'\n'` | `\n`                  | no                      | `\n`                   |
+/// | `'\r'` | `\r`                  | no                      | `\r`                   |
+/// | `'\r\n'` | `\r\n`              | no                      | `\r\n`                 |
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Newline {
+    Universal,
+    Untranslated,
+    Lf,
+    Cr,
+    CrLf,
+}
+
+/// `seennl` bits, as `Modules/_io/textio.c` names them.
+const SEEN_CR: u8 = 1;
+const SEEN_LF: u8 = 2;
+const SEEN_CRLF: u8 = 4;
+
+/// `_CHUNK_SIZE`: the block a `TextIOWrapper` feeds its decoder.
+const TEXT_CHUNK_SIZE: u64 = 8192;
+
+impl Newline {
+    /// An `open(..., newline=…)` value already checked to be legal.
+    pub fn from_arg(newline: Option<&str>) -> Newline {
+        match newline {
+            None => Newline::Universal,
+            Some("") => Newline::Untranslated,
+            Some("\r") => Newline::Cr,
+            Some("\r\n") => Newline::CrLf,
+            Some(_) => Newline::Lf,
+        }
+    }
+
+    /// Whether this handle runs an `IncrementalNewlineDecoder` (and so tracks
+    /// `newlines`): the two modes that recognise every line ending.
+    fn universal(self) -> bool {
+        matches!(self, Newline::Universal | Newline::Untranslated)
+    }
+
+    /// What a written `\n` is replaced with, when anything.
+    fn write_terminator(self) -> Option<&'static str> {
+        match self {
+            Newline::Cr => Some("\r"),
+            Newline::CrLf => Some("\r\n"),
+            _ => None,
+        }
+    }
+
+    /// Whether `line` (the bytes read so far, `last` just appended) is complete.
+    /// A `\r` under a universal mode needs the next byte to decide, which the
+    /// caller handles; here it does not end the line yet.
+    fn line_ends(self, line: &[u8]) -> bool {
+        match (self, line.last()) {
+            (Newline::Cr, Some(b'\r')) => true,
+            (Newline::CrLf, Some(b'\n')) => line.ends_with(b"\r\n"),
+            (Newline::Cr | Newline::CrLf, _) => false,
+            (_, Some(b'\n')) => true,
+            _ => false,
+        }
+    }
+
+    /// Split already-decoded text into lines, each keeping its terminator.
+    fn split_lines(self, text: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let end = match (self, bytes[i]) {
+                (Newline::Untranslated, b'\r') if bytes.get(i + 1) == Some(&b'\n') => Some(i + 2),
+                (Newline::Untranslated | Newline::Cr, b'\r') => Some(i + 1),
+                (Newline::CrLf, b'\r') if bytes.get(i + 1) == Some(&b'\n') => Some(i + 2),
+                (Newline::Universal | Newline::Untranslated | Newline::Lf, b'\n') => Some(i + 1),
+                _ => None,
+            };
+            match end {
+                Some(e) => {
+                    lines.push(text[start..e].to_string());
+                    start = e;
+                    i = e;
+                }
+                None => i += 1,
+            }
+        }
+        if start < text.len() {
+            lines.push(text[start..].to_string());
+        }
+        lines
+    }
+}
+
+/// The `seennl` bits for the line endings in `bytes`.
+fn newline_kinds(bytes: &[u8]) -> u8 {
+    let mut seen = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                seen |= SEEN_CRLF;
+                i += 1;
+            }
+            b'\r' => seen |= SEEN_CR,
+            b'\n' => seen |= SEEN_LF,
+            _ => {}
+        }
+        i += 1;
+    }
+    seen
 }
 
 /// The text encodings a native file handle can be opened with. pythonrs decodes
@@ -14960,7 +15087,7 @@ impl PyHost {
                     "errors" if cls == "TextIOWrapper" => {
                         return Ok(self.new_str("strict".to_string()))
                     }
-                    "newlines" if cls == "TextIOWrapper" => return Ok(Value::Undef),
+                    "newlines" if cls == "TextIOWrapper" => return Ok(self.io_newlines(id)),
                     _ => {}
                 }
                 if crate::builtins::type_has_method("TextIOWrapper", name)
@@ -26687,7 +26814,7 @@ impl PyHost {
         readable: bool,
         writable: bool,
         encoding: TextEncoding,
-        newline_translate: bool,
+        newline: Newline,
     ) -> Value {
         let id = self.io_handles.len() as u32;
         self.io_handles.push(IoCell::File {
@@ -26697,7 +26824,11 @@ impl PyHost {
             readable,
             writable,
             encoding,
-            newline_translate,
+            newline,
+            pushback: None,
+            seen_nl: 0,
+            chunk_base: 0,
+            scanned_to: 0,
         });
         self.alloc(PyObj::File { id })
     }
@@ -26925,6 +27056,17 @@ impl PyHost {
             }
             text = self.text_decode(id, &buf);
         }
+        // A `\r` that ends the read is half of a `\r\n` when a `\n` follows: the
+        // decoder (`pendingcr`) takes both as the one `\n` already counted, so
+        // the next read does not start with a stray newline.
+        if buf.last() == Some(&b'\r') && self.io_newline(id) == Newline::Universal {
+            match self.io_read_byte(id)? {
+                Some(b'\n') => buf.push(b'\n'),
+                Some(other) => self.io_unread_byte(id, other),
+                None => {}
+            }
+        }
+        self.io_note_newlines(id, &buf);
         Ok(text)
     }
 
@@ -26934,6 +27076,12 @@ impl PyHost {
         use std::io::Read;
         let mut one = [0u8; 1];
         let read = match self.io_handles.get_mut(id as usize) {
+            Some(IoCell::File {
+                file: Some(_),
+                readable: true,
+                pushback: pushback @ Some(_),
+                ..
+            }) => return Ok(pushback.take()),
             Some(IoCell::File {
                 file: Some(f),
                 readable: true,
@@ -26956,9 +27104,14 @@ impl PyHost {
     pub fn io_tell(&mut self, id: u32) -> Result<i64, String> {
         use std::io::Seek;
         match self.io_handles.get_mut(id as usize) {
-            Some(IoCell::File { file: Some(f), .. }) => {
-                f.stream_position().map(|p| p as i64).map_err(io_err)
-            }
+            Some(IoCell::File {
+                file: Some(f),
+                pushback,
+                ..
+            }) => f
+                .stream_position()
+                .map(|p| p as i64 - pushback.is_some() as i64)
+                .map_err(io_err),
             Some(IoCell::File { file: None, .. }) => Err(closed_err()),
             _ => Err("OSError: [Errno 29] Illegal seek".into()),
         }
@@ -26978,8 +27131,24 @@ impl PyHost {
             }
         };
         match self.io_handles.get_mut(id as usize) {
-            Some(IoCell::File { file: Some(f), .. }) => {
-                f.seek(from).map(|p| p as i64).map_err(io_err)
+            Some(IoCell::File {
+                file: Some(f),
+                pushback,
+                seen_nl,
+                chunk_base,
+                scanned_to,
+                ..
+            }) => {
+                let from = match (from, pushback.take()) {
+                    (SeekFrom::Current(off), Some(_)) => SeekFrom::Current(off - 1),
+                    (from, _) => from,
+                };
+                let pos = f.seek(from).map_err(io_err)?;
+                // `TextIOWrapper.seek` resets the decoder, `seennl` included.
+                *seen_nl = 0;
+                *chunk_base = pos;
+                *scanned_to = pos;
+                Ok(pos as i64)
             }
             Some(IoCell::File { file: None, .. }) => Err(closed_err()),
             _ => Err("OSError: [Errno 29] Illegal seek".into()),
@@ -27062,7 +27231,11 @@ impl PyHost {
     }
 
     pub fn io_write(&mut self, id: u32, s: &str) -> Result<Value, String> {
-        let bytes = self.text_encode(id, s)?;
+        // `newline='\r'` / `'\r\n'` write their terminator for every `\n`.
+        let bytes = match self.io_newline(id).write_terminator() {
+            Some(t) if s.contains('\n') => self.text_encode(id, &s.replace('\n', t))?,
+            _ => self.text_encode(id, s)?,
+        };
         self.io_write_bytes(id, &bytes)?;
         Ok(Value::Int(s.chars().count() as i64))
     }
@@ -27135,8 +27308,15 @@ impl PyHost {
             Some(IoCell::File {
                 file: Some(f),
                 writable: true,
+                pushback,
                 ..
             }) => {
+                // A look-ahead byte was read past the logical position; the
+                // write lands where the reader stopped.
+                if pushback.take().is_some() {
+                    use std::io::Seek;
+                    f.seek(std::io::SeekFrom::Current(-1)).map_err(io_err)?;
+                }
                 // Flush immediately: the handle is buffered, and a `with` block's
                 // `__exit__` does not yet close files, so an unflushed write would
                 // be invisible to a read-after-write in the same process.
@@ -27152,19 +27332,12 @@ impl PyHost {
     /// How a text handle turns bytes into `str`: its `encoding=`, then universal
     /// newlines when it was opened with the default `newline=None`.
     fn text_decode(&self, id: u32, bytes: &[u8]) -> String {
-        let (encoding, translate) = match self.io_handles.get(id as usize) {
-            Some(IoCell::File {
-                encoding,
-                newline_translate,
-                ..
-            }) => (*encoding, *newline_translate),
-            // A standard stream is UTF-8. `create_stdio` opens it with
-            // `newline="\n"` outside Windows, so `\r\n` and a lone `\r` reach
-            // the program as they are; only Windows translates.
-            _ => (TextEncoding::Utf8, cfg!(windows)),
+        let encoding = match self.io_handles.get(id as usize) {
+            Some(IoCell::File { encoding, .. }) => *encoding,
+            _ => TextEncoding::Utf8,
         };
         let text = encoding.decode(bytes);
-        if translate {
+        if self.io_newline(id) == Newline::Universal {
             translate_newlines(&text)
         } else {
             text
@@ -27187,8 +27360,10 @@ impl PyHost {
             Some(IoCell::File {
                 file: Some(f),
                 readable: true,
+                pushback,
                 ..
             }) => {
+                bytes.extend(pushback.take());
                 f.read_to_end(&mut bytes).map_err(io_err)?;
             }
             Some(IoCell::File { file: Some(_), .. }) => return Err(unsupported_read()),
@@ -27198,25 +27373,122 @@ impl PyHost {
             }
             _ => return Err(unsupported_read()),
         }
+        self.io_note_newlines(id, &bytes);
         Ok(self.text_decode(id, &bytes))
     }
 
-    /// `f.readline()` — one line up to and including `\n` (or EOF); "" at EOF.
+    /// `f.readline()` — one line up to and including its terminator (or EOF);
+    /// "" at EOF. Which bytes end a line is the handle's `newline=` mode: under
+    /// the two universal modes a `\r` ends one too, so the byte after it is read
+    /// to tell `\r\n` from a lone `\r`, and pushed back when it is not `\n`.
     pub fn io_readline(&mut self, id: u32) -> Result<String, String> {
+        let nl = self.io_newline(id);
         let mut buf: Vec<u8> = Vec::new();
         while let Some(b) = self.io_read_byte(id)? {
             buf.push(b);
-            if b == b'\n' {
+            if b == b'\r' && nl.universal() {
+                match self.io_read_byte(id)? {
+                    Some(b'\n') => buf.push(b'\n'),
+                    Some(other) => self.io_unread_byte(id, other),
+                    None => {}
+                }
+                break;
+            }
+            if nl.line_ends(&buf) {
                 break;
             }
         }
+        self.io_note_newlines(id, &buf);
         Ok(self.text_decode(id, &buf))
     }
 
-    /// `f.readlines()` / iteration — the remaining lines, each keeping its `\n`.
+    /// `f.readlines()` / iteration — the remaining lines, each keeping its
+    /// terminator.
     pub fn io_read_lines(&mut self, id: u32) -> Result<Vec<String>, String> {
         let all = self.io_read_all(id)?;
-        Ok(all.split_inclusive('\n').map(|l| l.to_string()).collect())
+        Ok(self.io_newline(id).split_lines(&all))
+    }
+
+    /// The `newline=` mode of handle `id`. A standard stream is opened by
+    /// `create_stdio` with `newline="\n"` outside Windows, so `\r\n` and a lone
+    /// `\r` reach the program as they are; Windows translates.
+    fn io_newline(&self, id: u32) -> Newline {
+        match self.io_handles.get(id as usize) {
+            Some(IoCell::File { newline, .. }) => *newline,
+            _ if cfg!(windows) => Newline::Universal,
+            _ => Newline::Lf,
+        }
+    }
+
+    /// Give back the byte a `\r` look-ahead read: the next read returns it.
+    fn io_unread_byte(&mut self, id: u32, b: u8) {
+        if let Some(IoCell::File { pushback, .. }) = self.io_handles.get_mut(id as usize) {
+            *pushback = Some(b);
+        }
+    }
+
+    /// Account for raw `bytes` a text read just consumed in `f.newlines`. The
+    /// decoder CPython runs is fed whole `_CHUNK_SIZE` blocks, so it has seen
+    /// every line ending up to the end of the block the read stopped in, not
+    /// just those the read returned; the rest of that block is scanned too.
+    fn io_note_newlines(&mut self, id: u32, bytes: &[u8]) {
+        use std::io::Seek;
+        let Some(IoCell::File {
+            file: Some(f),
+            newline,
+            pushback,
+            seen_nl,
+            chunk_base,
+            scanned_to,
+            ..
+        }) = self.io_handles.get_mut(id as usize)
+        else {
+            return;
+        };
+        if !newline.universal() {
+            return;
+        }
+        *seen_nl |= newline_kinds(bytes);
+        let Ok(pos) = f.stream_position() else {
+            return;
+        };
+        let pos = pos - pushback.is_some() as u64;
+        let fed = pos.saturating_sub(*chunk_base).div_ceil(TEXT_CHUNK_SIZE);
+        let target = *chunk_base + fed * TEXT_CHUNK_SIZE;
+        #[cfg(unix)]
+        if target > *scanned_to {
+            use std::os::unix::fs::FileExt;
+            let mut block = vec![0u8; (target - *scanned_to) as usize];
+            if let Ok(n) = f.read_at(&mut block, *scanned_to) {
+                *seen_nl |= newline_kinds(&block[..n]);
+            }
+        }
+        *scanned_to = (*scanned_to).max(target);
+    }
+
+    /// `f.newlines`: `IncrementalNewlineDecoder.newlines` — `None` until a line
+    /// ending has been seen (and always for a handle with no such decoder),
+    /// one string for one kind, else a tuple in `\r`, `\n`, `\r\n` order.
+    pub fn io_newlines(&mut self, id: u32) -> Value {
+        let seen = match self.io_handles.get(id as usize) {
+            Some(IoCell::File {
+                newline, seen_nl, ..
+            }) if newline.universal() => *seen_nl,
+            _ => 0,
+        };
+        let kinds: Vec<&str> = [(SEEN_CR, "\r"), (SEEN_LF, "\n"), (SEEN_CRLF, "\r\n")]
+            .iter()
+            .filter(|(bit, _)| seen & bit != 0)
+            .map(|(_, s)| *s)
+            .collect();
+        match kinds.as_slice() {
+            [] => Value::Undef,
+            [one] => self.new_str(one.to_string()),
+            many => {
+                let items = many.iter().map(|s| self.new_str(s.to_string())).collect();
+                self.new_tuple(items)
+            }
+        }
     }
 
     /// `f.close()` — drop the file (idempotent; no-op for standard streams).
@@ -27324,7 +27596,7 @@ struct OpenSpec {
     readable: bool,
     writable: bool,
     encoding: TextEncoding,
-    newline_translate: bool,
+    newline: Newline,
 }
 
 fn parse_open_spec(
@@ -27354,8 +27626,7 @@ fn parse_open_spec(
             return Err(format!("ValueError: illegal newline value: {other}"));
         }
     }
-    // Universal newlines are the default; any explicit value turns them off.
-    let newline_translate = !binary && newline.is_none();
+    let newline = Newline::from_arg(newline);
     let m: String = mode.chars().filter(|c| *c != 'b' && *c != 't').collect();
     let base = m.chars().next().unwrap_or('r');
     let plus = m.contains('+');
@@ -27396,7 +27667,7 @@ fn parse_open_spec(
         readable,
         writable,
         encoding,
-        newline_translate,
+        newline,
     })
 }
 
@@ -27449,7 +27720,7 @@ pub fn open_file(
             spec.readable,
             spec.writable,
             spec.encoding,
-            spec.newline_translate,
+            spec.newline,
         )
     }))
 }
@@ -27501,7 +27772,7 @@ pub fn open_fd(
             spec.readable,
             spec.writable,
             spec.encoding,
-            spec.newline_translate,
+            spec.newline,
         )
     }))
 }
