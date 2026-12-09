@@ -351,6 +351,10 @@ fn render_positioned(head: &str, mut pos: parser::SyntaxPos, src: &str, filename
 pub struct RunReport {
     pub exit_code: i32,
     pub stderr: Option<String>,
+    /// The program ended on an uncaught `KeyboardInterrupt`
+    /// (`_PyRuntime.signals.unhandled_keyboard_interrupt`): the binary ends the
+    /// process by `SIGINT` once shutdown is done, as `Py_RunMain` does.
+    pub keyboard_interrupt: bool,
 }
 
 /// When the binary flushes the standard streams relative to reporting the
@@ -405,7 +409,27 @@ pub fn run_main_program(
         stdio::write(stdio::Stream::Stderr, text);
     }
     shut_down();
+    if report.keyboard_interrupt {
+        return exit_sigint();
+    }
     report.exit_code
+}
+
+/// `exit_sigint` (Modules/main.c): end the process the way an uncaught
+/// `KeyboardInterrupt` should look to its parent — killed by `SIGINT` under the
+/// default disposition, so a shell sees status 130 and a `subprocess` caller
+/// sees `-2`. Only if the signal fails to end the process is `SIGINT + 128`
+/// returned as an ordinary exit status.
+fn exit_sigint() -> i32 {
+    #[cfg(unix)]
+    // SAFETY: resetting this process's SIGINT disposition and signalling itself;
+    // neither call touches memory the program owns.
+    unsafe {
+        if libc::signal(libc::SIGINT, libc::SIG_DFL) != libc::SIG_ERR {
+            libc::kill(libc::getpid(), libc::SIGINT);
+        }
+    }
+    128 + 2
 }
 
 /// Compile and run `src` as `__main__`, classifying how it ended. Shutdown is
@@ -431,6 +455,7 @@ fn execute_program(
                     crate::tbcolor::can_colorize_stderr(),
                     || render_compile_error(&e, src, tb_filename),
                 )),
+                keyboard_interrupt: false,
             }
         }
     };
@@ -451,6 +476,7 @@ fn execute_program(
         Ok(_) => RunReport {
             exit_code: 0,
             stderr: None,
+            keyboard_interrupt: false,
         },
         Err(e) => match crate::tbcolor::with(crate::tbcolor::can_colorize_stderr(), || {
             host::classify_top_error(&e)
@@ -458,11 +484,18 @@ fn execute_program(
             host::TopExit::SystemExit { code, message } => RunReport {
                 exit_code: code,
                 stderr: message,
+                keyboard_interrupt: false,
             },
-            host::TopExit::Uncaught { traceback } => RunReport {
-                exit_code: 1,
-                stderr: Some(traceback),
-            },
+            host::TopExit::Uncaught { traceback } => {
+                let keyboard_interrupt = host::uncaught_is_keyboard_interrupt(&e);
+                RunReport {
+                    // `exit_sigint`'s fallback status, for an embedder that
+                    // reads the report rather than letting the binary signal.
+                    exit_code: if keyboard_interrupt { 128 + 2 } else { 1 },
+                    stderr: Some(traceback),
+                    keyboard_interrupt,
+                }
+            }
         },
     }
 }

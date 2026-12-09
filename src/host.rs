@@ -5330,6 +5330,30 @@ impl PyHost {
         {
             return Ok(());
         }
+        // `del x` makes `x` local to a function (unless declared `global`), so
+        // there it is `DELETE_FAST`: an unbound one is `UnboundLocalError`, and
+        // a module global of the same name is never touched.
+        // `nonlocal x; del x` is `DELETE_DEREF`: it empties the enclosing
+        // function's cell, so a later read there is `UnboundLocalError`.
+        if self.frame().nonlocals_decl.contains(name) {
+            let mut env = self.cur_env().borrow().parent.clone();
+            while let Some(e) = env {
+                if e.borrow_mut().vars.shift_remove(name).is_some() {
+                    return Ok(());
+                }
+                let parent = e.borrow().parent.clone();
+                env = parent;
+            }
+            return Err(free_variable_error(name));
+        }
+        let f = self.frame();
+        let function_local = !f.is_module_frame()
+            && !f.is_class_body
+            && !f.globals_decl.contains(name)
+            && !f.nonlocals_decl.contains(name);
+        if function_local {
+            return Err(unbound_local_error(name));
+        }
         if self.globals_mut().shift_remove(name).is_some() {
             return Ok(());
         }
@@ -21978,6 +22002,28 @@ pub fn classify_top_error(err: &str) -> TopExit {
         TopExit::Uncaught {
             traceback: h.render_traceback(err),
         }
+    })
+}
+
+/// Whether the uncaught exception `err` names is a `KeyboardInterrupt` (or a
+/// subclass): `run_eval_code_obj`'s `PyErr_ExceptionMatches(
+/// PyExc_KeyboardInterrupt)`, which sets
+/// `_PyRuntime.signals.unhandled_keyboard_interrupt` so that `Py_RunMain` ends
+/// the process through `exit_sigint` rather than with status 1. A group holding
+/// one does not match, as it does not in CPython.
+pub fn uncaught_is_keyboard_interrupt(err: &str) -> bool {
+    let user_line = user_str_lines(err);
+    let err = user_line.as_deref().unwrap_or(err);
+    with_host(|h| {
+        if let Some(exc @ Value::Obj(_)) = &h.exc {
+            let class = h.type_name(exc);
+            return class_is_subclass(h, &class, "KeyboardInterrupt");
+        }
+        // Raised on the CPython side of the bridge: it crosses as the error
+        // string plus the `foreign_exc` record (see `classify_top_error`).
+        h.foreign_exc.as_ref().is_some_and(|fe| {
+            fe.line == err && (err == "KeyboardInterrupt" || err.starts_with("KeyboardInterrupt:"))
+        })
     })
 }
 
