@@ -27158,8 +27158,10 @@ impl PyHost {
                 newline_translate,
                 ..
             }) => (*encoding, *newline_translate),
-            // A standard stream is UTF-8 and translates, as CPython's are.
-            _ => (TextEncoding::Utf8, true),
+            // A standard stream is UTF-8. `create_stdio` opens it with
+            // `newline="\n"` outside Windows, so `\r\n` and a lone `\r` reach
+            // the program as they are; only Windows translates.
+            _ => (TextEncoding::Utf8, cfg!(windows)),
         };
         let text = encoding.decode(bytes);
         if translate {

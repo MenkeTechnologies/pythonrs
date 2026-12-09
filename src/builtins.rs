@@ -8557,12 +8557,39 @@ fn call_named_builtin(
                 host::write_stdout(&s)?;
             }
             host::flush_stdout()?;
-            let mut line = String::new();
-            let _ = with_host(|h| h.stdin.read_line(&mut line));
-            let line = line
-                .trim_end_matches('\n')
-                .trim_end_matches('\r')
-                .to_string();
+            // `fin = sys.stdin`: a reassigned one (`io.StringIO`, a pipe
+            // wrapper) is read through its own `readline()`.
+            let fin = with_host(|h| {
+                let sys = h.sys_module_entry("sys")?;
+                h.get_attr(&sys, "stdin").ok()
+            });
+            let line = match fin {
+                Some(f) if with_host(|h| h.file_id(&f)) != Some(2) => {
+                    let got = host::call_method(&f, "readline", vec![], vec![])?;
+                    match with_host(|h| h.as_str(&got)) {
+                        Some(s) => s,
+                        None => {
+                            let (fin_t, got_t) =
+                                with_host(|h| (h.type_name(&f), h.type_name(&got)));
+                            return Err(host::type_error(&format!(
+                                "{fin_t}.readline() must return a str, not {got_t}"
+                            )));
+                        }
+                    }
+                }
+                _ => {
+                    let mut line = String::new();
+                    let _ = with_host(|h| h.stdin.read_line(&mut line));
+                    line
+                }
+            };
+            // `PyFile_GetLine`: an empty read is end of file, not an empty line
+            // (which would still carry its `\n`); otherwise exactly one trailing
+            // `\n` is dropped — stdin translates no `\r`, so `a\r\n` gives `a\r`.
+            if line.is_empty() {
+                return Err("EOFError: EOF when reading a line".to_string());
+            }
+            let line = line.strip_suffix('\n').unwrap_or(&line).to_string();
             Ok(with_host(|h| h.new_str(line)))
         }
         // `exit([code])` / `quit([code])` — the `site` module's `Quitter`
