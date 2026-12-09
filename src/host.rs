@@ -19972,11 +19972,42 @@ fn metaclass_instantiate(
     Ok(newcls)
 }
 
+/// CPython's default `sys.getrecursionlimit()`.
+const DEFAULT_RECURSION_LIMIT: usize = 1000;
+
+thread_local! {
+    /// `tstate->py_recursion_limit`: the most Python frames (the module's
+    /// included) the thread may hold, as `sys.setrecursionlimit` last set it.
+    static RECURSION_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(DEFAULT_RECURSION_LIMIT) };
+}
+
+/// `sys.getrecursionlimit()`.
+pub fn recursion_limit() -> usize {
+    RECURSION_LIMIT.get()
+}
+
+/// `sys_setrecursionlimit_impl` once the argument is known to be `>= 1`: a
+/// limit at or below the current depth is refused, since the running frames
+/// would already exceed it.
+pub fn set_recursion_limit(limit: usize) -> Result<(), String> {
+    let depth = with_host(|h| h.frames.len());
+    if depth >= limit {
+        return Err(format!(
+            "RecursionError: cannot set the recursion limit to {limit} at the recursion \
+             depth {depth}: the limit is too low"
+        ));
+    }
+    RECURSION_LIMIT.set(limit);
+    Ok(())
+}
+
+/// Whether one more Python frame on top of `depth` would pass the limit.
+fn recursion_exceeded(depth: usize) -> bool {
+    depth >= recursion_limit()
+}
+
 /// Execute a user function/closure body on a fresh frame.
-/// Maximum Python call depth before a `RecursionError` (CPython's default
-/// `sys.getrecursionlimit()`). Sized to stay well within the interpreter
-/// thread's 512 MiB stack (see `main`).
-const RECURSION_LIMIT: usize = 1000;
 
 pub fn run_user_func(
     fv: &FuncVal,
@@ -20075,11 +20106,10 @@ fn call_user_func(
         with_host(|h| h.swap_module(saved_mod));
         return Ok(obj);
     }
-    // Recursion guard: raise a catchable `RecursionError` before the deep Rust
-    // call chain per Python frame exhausts the (large but finite) native stack.
-    // The limit matches CPython's default (1000); the interpreter runs on a
-    // 512 MiB-stack thread, which comfortably holds that many frames.
-    if with_host(|h| h.frames.len() >= RECURSION_LIMIT) {
+    // Recursion guard: `sys.getrecursionlimit()` frames, as CPython counts
+    // them, and — since this path recurses on the native stack, which a raised
+    // limit can outrun — the stack itself (`stack::call_exhausted`).
+    if with_host(|h| recursion_exceeded(h.frames.len())) || crate::stack::call_exhausted() {
         return Err("RecursionError: maximum recursion depth exceeded".to_string());
     }
     let saved_mod = with_host(|h| {
@@ -20249,7 +20279,7 @@ pub fn enter_linked(
     let owner = owner_opt.or_else(|| fv.owner.clone());
     bind_class_cell(&def, &fv, &owner, &env);
     let entered = with_host(|h| {
-        if h.frames.len() >= RECURSION_LIMIT {
+        if recursion_exceeded(h.frames.len()) {
             return false;
         }
         let mut frame = call_frame(h, &fv, env, locals, name, frame_self, owner);

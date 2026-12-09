@@ -12243,11 +12243,9 @@ fn call_sys(name: &str, args: Vec<Value>, kwargs: Vec<(String, Value)>) -> Resul
             Err(host::raise_value(&exc)?)
         }
         "getsizeof" => sys_getsizeof(&args, &kwargs),
-        "getrecursionlimit" => Ok(Value::Int(1000)),
-        // The limit itself is not enforced yet (see BUGS.md), but the argument
-        // check is CPython's: `sys_setrecursionlimit_impl` refuses anything
-        // below 1 before touching the interpreter state, and pythonrs accepted
-        // `sys.setrecursionlimit(0)` silently.
+        "getrecursionlimit" => Ok(Value::Int(host::recursion_limit() as i64)),
+        // `sys_setrecursionlimit_impl`: refuse anything below 1 before touching
+        // the interpreter state, then a limit the running depth already meets.
         "setrecursionlimit" => {
             let a0 = arg0(&args)?;
             match with_host(|h| h.index_fit(&a0)) {
@@ -12259,7 +12257,9 @@ fn call_sys(name: &str, args: Vec<Value>, kwargs: Vec<(String, Value)>) -> Resul
                 host::IndexFit::Fits(n) if n > i32::MAX as i64 || n < i32::MIN as i64 => {
                     Err("OverflowError: Python int too large to convert to C int".to_string())
                 }
-                host::IndexFit::Fits(n) if n >= 1 => Ok(Value::Undef),
+                host::IndexFit::Fits(n) if n >= 1 => {
+                    host::set_recursion_limit(n as usize).map(|()| Value::Undef)
+                }
                 host::IndexFit::NotInt => Err(host::type_error(&format!(
                     "'{}' object cannot be interpreted as an integer",
                     with_host(|h| h.type_name(&a0))

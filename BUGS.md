@@ -1900,8 +1900,21 @@ written.
   was accepted silently. It reports
   `ValueError: recursion limit must be greater or equal than 1` below 1,
   `OverflowError: Python int too large to convert to C int` past a C `int`, and
-  the `__index__` `TypeError` for a non-integer. The limit itself is still not
-  enforced; see below.
+  the `__index__` `TypeError` for a non-integer.
+- **`sys.setrecursionlimit` is enforced.** The limit was a hard-coded 1000:
+  `sys.getrecursionlimit()` always answered `1000` and a script that raised the
+  limit to recurse deeper still died at depth 1000. The limit is now per
+  thread, read by both call paths, and `sys.setrecursionlimit(n)` at a depth
+  `>= n` raises `RecursionError: cannot set the recursion limit to n at the
+  recursion depth d: the limit is too low` as `sys_setrecursionlimit_impl`
+  does. Calls linked onto the running VM cost no native stack, so a raised
+  limit reaches as deep as CPython's. A call that recurses through native code
+  (`map`, a dunder, a call inside a generator body — which runs on a 64 MB
+  coroutine stack) also checks the stack it is on and raises `RecursionError`
+  one margin above its end; before, such a recursion past the stack's capacity
+  died with `SIGBUS`. Still open: that native bound is lower than CPython's —
+  inside a debug-build generator body the ceiling falls short of the default
+  1000, where CPython reaches the full limit.
 - **The `n` presentation type.** `n` reached no arm of the renderer at all and
   fell through to the no-type one, so `format(1234567.891, 'n')` printed the
   `repr` (`1234567.891`) where CPython gives `1.23457e+06`, and

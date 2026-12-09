@@ -2689,3 +2689,25 @@ print(divmod(-7, 2), divmod(7, -2), divmod(-7.5, 2), (-7) // 2.0, -7 % 3.0, 7 % 
 print(round(2.5), round(3.5), round(-2.5), round(2.675, 2), round(1234, -2), round(1250, -2))
 print(format(1234567.891, ',.2f'), format(255, '#010b'), format(-255, 'x'), format(0.000123, 'g'))
 print(f'{3.14159:10.3e}|{255:#x}|{"ab":>5}|{1e22}|{1e-5}|{123456789012345678.0}')
+#==#
+# ── sys.setrecursionlimit is enforced: raised, lowered, and refused ──────────
+import sys
+def depth(n): return 0 if n == 0 else 1 + depth(n - 1)
+sys.setrecursionlimit(60)
+print(sys.getrecursionlimit(), depth(30))
+try:
+    depth(200)
+except RecursionError:
+    print('RecursionError at 200')
+def refuse(k):
+    if k:
+        return refuse(k - 1)
+    try:
+        sys.setrecursionlimit(5)
+    except RecursionError:
+        print('limit 5 refused at depth', k)
+    sys.setrecursionlimit(40)
+refuse(10)
+print(sys.getrecursionlimit())
+sys.setrecursionlimit(3000)
+print(sys.getrecursionlimit(), depth(2500))

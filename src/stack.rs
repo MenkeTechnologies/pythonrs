@@ -203,6 +203,20 @@ pub fn parser_exhausted() -> bool {
     !roomy(sp) && bounds(sp).is_some_and(|b| sp <= b.soft + MARGIN)
 }
 
+/// Whether a Python call that recurses on the native stack (one entered through
+/// `host::run_user_func` rather than linked onto the running VM) must stop: the
+/// same threshold as [`parser_exhausted`], one margin above the soft limit.
+///
+/// CPython's Python-to-Python calls use no C stack, so the only bound it puts
+/// on them is `sys.getrecursionlimit()`. A pythonrs call made from native code
+/// costs a run of Rust frames, so a limit raised with `sys.setrecursionlimit`
+/// can outrun the stack in hand — the 512 MB interpreter thread, or a
+/// generator's 64 MB coroutine stack. This turns that into a catchable
+/// `RecursionError` rather than a `SIGSEGV`.
+pub fn call_exhausted() -> bool {
+    parser_exhausted()
+}
+
 /// The `RecursionError` a compiler walk raises below the soft limit:
 /// `_Py_CheckRecursiveCall(tstate, " during compilation")`.
 fn compile_error(b: Bounds, sp: usize) -> String {
