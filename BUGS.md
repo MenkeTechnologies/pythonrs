@@ -9,6 +9,20 @@ fixed. Every line below was re-checked against the **default-build** binary
 written.
 
 ## Implemented (previously listed here as gaps)
+- **Text files honour every `newline=` mode.** The handle kept one flag —
+  translate or not — and always ended a line at `\n`. So under the default
+  universal mode a lone `\r` did not end a line (`a\rb\n` read as one line),
+  `newline=''` and `newline='\r'` split only on `\n`, `newline='\r'`/`'\r\n'`
+  wrote `\n` untranslated, `read(n)` ending on the `\r` of a `\r\n` returned
+  the `\n` again from the next read, and `f.newlines` was always `None`. The
+  handle now carries `_io.TextIOWrapper`'s mode: `None` and `''` end a line at
+  `\n`, `\r\n` or a lone `\r` (reading one byte past a `\r`, pushed back when
+  it is not `\n`; `tell`/`seek`/a following write account for it), `'\n'`,
+  `'\r'` and `'\r\n'` end it only there, only `None` translates, and
+  `'\r'`/`'\r\n'` write their terminator for each `\n`. `f.newlines` reports
+  what `IncrementalNewlineDecoder.seennl` would — including the rest of the
+  8 KB block a read stopped in, which CPython's decoder has already been fed —
+  and a seek resets it as `TextIOWrapper.seek` does.
 - **`input()` at end of input raises `EOFError`.** An empty read returned `''`,
   so the usual `while True: try: input() except EOFError: break` loop never
   ended on piped input. `PyFile_GetLine`'s rules now apply: an empty read is
@@ -2372,7 +2386,7 @@ written.
   CRLF file came back as `'a\r\nb'` from `read()` and `['a\r\n', 'b']` from
   `readlines()` instead of CPython's universal-newline `'a\nb'` / `['a\n', 'b']`.
   The handle now carries a `TextEncoding` (utf-8, ascii, latin-1, resolved through
-  CPython's own name normalisation) and a `newline_translate` flag, and `open`
+  CPython's own name normalisation) and a `newline=` mode (see the `newline=` entry above), and `open`
   takes CPython's real positional signature so the arguments land in the right
   slots. An encoding pythonrs cannot serve is `LookupError: unknown encoding: X`
   at open time rather than UTF-8 bytes at write time, a character the codec cannot
@@ -2969,6 +2983,13 @@ written.
 
 ## Partial / simplified semantics
 
+- **A text-mode write after a read lands at the logical position.** A native
+  text handle reads exactly what each call returns, so `f.readline()` then
+  `f.write(s)` on an `r+`/`w+` handle writes right after that line. CPython's
+  `TextIOWrapper` has already pulled a whole block through its buffer, so the
+  same write lands at the end of that block (the end of a small file). `tell()`
+  after a lone `\r` is the byte offset here, where CPython returns an opaque
+  cookie that encodes its decoder state.
 - **Open from a parity probe against CPython 3.14.8.** Measured, not fixed:
   `inspect.isgeneratorfunction(f)` raises `cannot pass 'code' to a CPython
   stdlib call`; a nested unpacking target

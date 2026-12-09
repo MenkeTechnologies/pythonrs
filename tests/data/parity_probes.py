@@ -2794,3 +2794,27 @@ r = subprocess.run([sys.executable, "-c", "import sys; print(repr(sys.stdin.read
 print(r.stdout.decode(), r.returncode)
 r = subprocess.run([sys.executable, "-c", "raise KeyboardInterrupt"], capture_output=True)
 print(r.returncode)
+#==#
+# ── text files honour newline=: line ends, translation, f.newlines, writes ────
+import os, tempfile
+d = tempfile.mkdtemp(); p = os.path.join(d, "f.txt")
+def w(b):
+    with open(p, "wb") as f: f.write(b)
+for data in [b"a\r\nb\rc\nd", b"\r\r\n\n\r", b"x\r", b"no newline", b"", b"\xc3\xa9\r\xc3\xa9\r\n"]:
+    w(data)
+    for nl in [None, "", "\n", "\r", "\r\n"]:
+        with open(p, newline=nl) as f:
+            a = []
+            while True:
+                l = f.readline()
+                if not l: break
+                a.append(l)
+            print(repr(nl), a, f.newlines)
+        with open(p, newline=nl) as f: print(" it", list(f), repr(f.read()))
+        with open(p, newline=nl) as f: print(" rd", repr(f.read(2)), repr(f.read()), f.newlines)
+        with open(p, newline=nl) as f: print(" rl", f.readline() and f.readlines())
+for nl in [None, "", "\n", "\r", "\r\n"]:
+    with open(p, "w", newline=nl) as f: f.write("a\nb\r\nc\r"); print("w", f.tell())
+    with open(p, "rb") as f: print(repr(nl), f.read())
+import shutil
+shutil.rmtree(d)
