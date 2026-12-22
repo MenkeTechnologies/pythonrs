@@ -500,9 +500,12 @@ fn execute_program(
     }
 }
 
-/// Interpreter shutdown, in `Py_FinalizeEx`'s order: `atexit` callbacks, then
+/// Interpreter shutdown, in `Py_FinalizeEx`'s order: the non-daemon threads are
+/// waited for, then `atexit` callbacks, then
 /// the remaining teardown output, then the standard streams are flushed.
 fn shut_down() {
+    #[cfg(feature = "stdlib-ffi")]
+    ffi::join_threads();
     // `atexit` callbacks run at interpreter shutdown, after the top-level program
     // finishes (whether it returned or raised), before teardown warnings.
     host::run_atexit_callbacks();

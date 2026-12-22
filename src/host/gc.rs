@@ -90,7 +90,7 @@ pub(super) struct GcState {
     marks: Marks,
     pending: Vec<u32>,
     /// The main thread's runs and pins.
-    main: GcContext,
+    pub(super) main: GcContext,
 }
 
 /// One mark bit per heap slot.
@@ -137,8 +137,8 @@ impl GcState {
 /// host's own destruction dropping a suspended generator's coroutine stack at
 /// exit, goes away with everything it tracked.
 fn with_live_host(f: impl FnOnce(&mut PyHost)) {
-    let _ = HOST.try_with(|h| {
-        if let Ok(mut h) = h.try_borrow_mut() {
+    threads::with_live_host_cell(|h, me| {
+        if let Some(mut h) = threads::borrow(h, me) {
             f(&mut h);
         }
     });

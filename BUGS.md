@@ -9,6 +9,16 @@ fixed. Every line below was re-checked against the **default-build** binary
 written.
 
 ## Implemented (previously listed here as gaps)
+
+- **Threads run pythonrs code.** `threading.Thread`, `ThreadPoolExecutor`,
+  `ThreadingHTTPServer` and everything else that starts a thread on the bridged
+  build start a CPython OS thread, and a pythonrs function reached from one
+  used to find an empty heap (`TypeError: 'object' object is not callable`,
+  once per thread). The `python` binary now shares its host with those threads
+  under the GIL, each with its own frame stack and exception state
+  (`src/host/threads.rs`), `_thread` is CPython's own, and exit waits for
+  non-daemon threads before running `atexit` callbacks. Tests:
+  `tests/threads.rs`.
 - **Text files honour every `newline=` mode.** The handle kept one flag —
   translate or not — and always ended a line at `\n`. So under the default
   universal mode a lone `\r` did not end a line (`a\rb\n` read as one line),
@@ -3016,24 +3026,15 @@ written.
   `logging.exception` and `unittest` reports carry the traceback. Frames that
   ran inside CPython between two pythonrs frames are only shown on the final
   render, not in the synthesized chain.
-- **A pythonrs callable or object cannot be used from a worker thread.** On the
-  bridged build `import threading` is CPython's, and CPython's `threading.py`
-  imports the REAL C `_thread` — not the native `_thread` this crate ships — so
-  `Thread.start()` spawns a genuine OS thread rather than running the target
-  inline. `PyHost` is a `thread_local`, so on that thread the heap is empty and
-  every pythonrs value resolves to nothing: the target comes back as a bare
-  `object` and the thread dies with `TypeError: 'object' object is not callable`,
-  once per thread, with the program's own result silently missing. Measured:
-  `threading.Thread(target=print, args=('x',)).start()` works (the target is a
-  CPython builtin) while `threading.Thread(target=res.append, args=(1,)).start()`
-  fails for a pythonrs `res`, and `_thread.get_ident() != threading.get_ident()`
-  because two different `_thread` modules are live at once. The native `_thread`
-  arm and its inline-execution semantics therefore only apply to the
-  `--no-default-features` build; the header comment in `src/stdlib/pythread.rs`
-  describes that build, not this one. Closing the gap means putting the native
-  `_thread` into the embedded interpreter's `sys.modules` before `threading` is
-  imported, which would also make every thread on the default build serialise —
-  a decision about what the default build IS, not a defect to patch.
+- **Threads: where a pythonrs thread differs from a CPython one.** On the
+  bridged build a program's threads are CPython's, sharing its heap under the
+  GIL (see "Implemented"). The GIL changes hands inside CPython calls and
+  `time.sleep`, not between pythonrs bytecodes, so a thread computing in pure
+  pythonrs code runs on until it makes one; other blocking native operations
+  (reading standard input, an `open()`ed pipe) hold it while they wait. A
+  thread's own `asyncio` loop is separate, but `call_soon_threadsafe` and
+  `run_coroutine_threadsafe` do not exist. The `--no-default-features` build
+  and an embedder's host still run a thread's target inline at `start()`.
 - **Pickling across the bridge: what is still not CPython.** A class or function
   defined in an imported program module (not `__main__`) is looked up by CPython's
   importer under that module's name, which imports a separate CPython copy of the
@@ -3372,10 +3373,8 @@ module then raises `ModuleNotFoundError`.
   (`argv` from the process args, `exit`/`getrecursionlimit`/`setrecursionlimit`,
   `maxsize`, `version`/`version_info` reporting the emulated CPython `3.14.6`,
   `platform` (`darwin`/`linux`), `path`, `modules`, `executable`,
-  `stdout`/`stderr`/`stdin` file objects), and `_thread` (the single-threaded
-  primitives `threading` is built on — native under the bridge too, since a
-  target handed to CPython's `_thread` would run on an OS thread whose pythonrs
-  heap, a `thread_local`, is empty). `collections`'s four MUTABLE containers
+  `stdout`/`stderr`/`stdin` file objects), and, outside the bridged `python` binary, `_thread` (single-threaded
+  primitives; the binary uses CPython's). `collections`'s four MUTABLE containers
   (`deque`, `Counter`, `defaultdict`, `OrderedDict`) are native in a default
   build as well: a CPython one would hand its values back through the by-value
   marshaler, so `dd['k'].append(1)` would mutate a throwaway copy. `namedtuple`

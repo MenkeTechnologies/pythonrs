@@ -25,6 +25,8 @@ fn main() -> ExitCode {
 }
 
 fn run_main() -> ExitCode {
+    // This thread's host is the program's: the threads the program starts share it.
+    pythonrs::host::threads::register_program_thread();
     // `PYTHONHASHSEED` is validated before ANYTHING else, because CPython
     // validates it in pre-initialization — before argv parsing, before the
     // script is even opened — and dies with this exact text. Accepting a value

@@ -282,8 +282,75 @@ pub fn init() -> bool {
         install_main_module_hook();
         install_warn_hook();
         preload_unlocked_probes();
+        if crate::host::threads::is_program_thread() {
+            hold_gil();
+        }
     });
     BRIDGE_USABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keep the GIL on the program's thread for good, as CPython's main thread
+/// does: whoever holds it may touch the host, so a worker thread runs pythonrs
+/// code only while this one is inside a CPython call (or an
+/// [`allow_threads`]) that let go of it.
+fn hold_gil() {
+    // SAFETY: the interpreter is initialized. The state is never released, so
+    // there is nothing to pair it with.
+    unsafe {
+        pyo3::ffi::PyGILState_Ensure();
+    }
+    // A pythonrs call nests through far more native stack than a CPython one;
+    // a worker's default stack would overflow at a depth the program's own
+    // thread takes easily. The reservation is virtual.
+    let _ = Python::attach(|py| {
+        py.import("_thread")?
+            .getattr("stack_size")?
+            .call1((WORKER_STACK,))
+            .map(|_| ())
+    });
+}
+
+/// Stack reserved for each thread the program starts.
+const WORKER_STACK: usize = 256 * 1024 * 1024;
+
+/// Run a blocking native operation (`time.sleep`, a read from the terminal)
+/// with the GIL released when this thread holds it for the program, so its
+/// other threads run meanwhile. `f` must not touch the host or CPython.
+pub fn allow_threads<R>(f: impl FnOnce() -> R) -> R {
+    if !crate::host::threads::bridged()
+        || !INTERPRETER_STARTED.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return f();
+    }
+    // SAFETY: a thread running code for the program host holds the GIL once
+    // the interpreter has started (`hold_gil`, or the CPython call that entered
+    // a worker), which is what `PyEval_SaveThread` requires.
+    unsafe {
+        let state = pyo3::ffi::PyEval_SaveThread();
+        let r = f();
+        pyo3::ffi::PyEval_RestoreThread(state);
+        r
+    }
+}
+
+/// `threading._shutdown()`, as `Py_FinalizeEx` calls it first: wait for the
+/// program's non-daemon threads.
+pub fn join_threads() {
+    if !INTERPRETER_STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    Python::attach(|py| {
+        let Ok(threading) = py
+            .import("sys")
+            .and_then(|s| s.getattr("modules"))
+            .and_then(|m| m.get_item("threading"))
+        else {
+            return;
+        };
+        if let Err(e) = threading.call_method0("_shutdown") {
+            e.print(py);
+        }
+    });
 }
 
 /// Import, while the interpreter starts and before any program runs, the
@@ -1743,6 +1810,22 @@ thread_local! {
         std::cell::RefCell::new(BridgeIdentity::default());
 }
 
+/// This thread's [`IDENTITY`], for [`crate::host::threads`] to share with the
+/// program's worker threads.
+pub(crate) fn identity_ptr() -> *const () {
+    IDENTITY.with(|m| m as *const _ as *const ())
+}
+
+/// Run `f` on the identity tables of the host this thread runs code for.
+fn with_identity<R>(f: impl FnOnce(&std::cell::RefCell<BridgeIdentity>) -> R) -> R {
+    match crate::host::threads::shared_identity() {
+        // SAFETY: the pointer came from `identity_ptr` on the program thread,
+        // whose tables outlive every worker (see `host::threads`).
+        Some(p) => f(unsafe { &*(p as *const std::cell::RefCell<BridgeIdentity>) }),
+        None => IDENTITY.with(f),
+    }
+}
+
 /// The cached `_pyrs_mirror` helper module: the metaclass a mirror is built
 /// with, and `make_mirror`. Calling a pristine mirror constructs the NATIVE
 /// class (`pickle` rebuilding `P(*args)` from a `__reduce__`), and any change
@@ -1917,13 +2000,13 @@ fn _native_new(py: Python, cls: &Bound<PyAny>) -> PyResult<Option<Py<PyAny>>> {
 #[pyfunction]
 fn _detach(cls: &Bound<PyAny>) {
     let key = cls.as_ptr() as usize;
-    IDENTITY.with(|m| m.borrow_mut().pristine.remove(&key));
+    with_identity(|m| m.borrow_mut().pristine.remove(&key));
 }
 
 /// The class key of the native class `obj` mirrors, if `obj` is a mirror that
 /// still stands for it in the host of `generation` (this thread's live one).
 fn pristine_class(obj: &Bound<PyAny>, generation: u64) -> Option<String> {
-    IDENTITY.with(|m| {
+    with_identity(|m| {
         m.borrow()
             .pristine
             .get(&(obj.as_ptr() as usize))
@@ -1980,10 +2063,10 @@ fn class_mirror<'py>(
     }
     let _ = ns_dict.set_item("__qualname__", qualname);
     let key = (host.generation, cname.to_string());
-    let cached = IDENTITY.with(|m| m.borrow().mirrors.get(&key).map(|o| o.clone_ref(py)));
+    let cached = with_identity(|m| m.borrow().mirrors.get(&key).map(|o| o.clone_ref(py)));
     if let Some(mirror) = cached {
         let mirror = mirror.into_bound(py);
-        let still_pristine = IDENTITY.with(|m| {
+        let still_pristine = with_identity(|m| {
             m.borrow()
                 .pristine
                 .contains_key(&(mirror.as_ptr() as usize))
@@ -2033,7 +2116,7 @@ fn class_mirror<'py>(
         .getattr("make_mirror")
         .and_then(|f| f.call1((name, bases, ns_dict, native_new, builtin_base)))
         .map_err(|e| e.to_string())?;
-    IDENTITY.with(|m| {
+    with_identity(|m| {
         let mut m = m.borrow_mut();
         m.pristine.insert(mirror.as_ptr() as usize, key.clone());
         m.mirrors.insert(key, mirror.clone().unbind());
@@ -2055,7 +2138,7 @@ fn callable_proxy<'py>(
         ));
     };
     let key = (host.generation, *id);
-    if let Some(p) = IDENTITY.with(|m| m.borrow().callables.get(&key).map(|o| o.clone_ref(py))) {
+    if let Some(p) = with_identity(|m| m.borrow().callables.get(&key).map(|o| o.clone_ref(py))) {
         return Ok(p.into_bound(py));
     }
     let proxy = PyrsCallable {
@@ -2064,7 +2147,7 @@ fn callable_proxy<'py>(
         module: None,
     };
     let proxy = Py::new(py, proxy).map_err(|e| e.to_string())?.into_any();
-    IDENTITY.with(|m| m.borrow_mut().callables.insert(key, proxy.clone_ref(py)));
+    with_identity(|m| m.borrow_mut().callables.insert(key, proxy.clone_ref(py)));
     Ok(proxy.into_bound(py))
 }
 
@@ -2121,7 +2204,7 @@ fn instance_from_mirror(
     cname: String,
 ) -> Result<Value, String> {
     let key = obj.as_ptr() as usize;
-    let known = IDENTITY.with(|m| {
+    let known = with_identity(|m| {
         m.borrow()
             .converted
             .get(&key)
@@ -2147,7 +2230,7 @@ fn instance_from_mirror(
         }
         None => host.new_instance(cname.clone(), crate::host::NameMap::default()),
     };
-    IDENTITY.with(|m| {
+    with_identity(|m| {
         m.borrow_mut()
             .converted
             .insert(key, (host.generation, obj.clone().unbind(), inst.clone()))
@@ -2589,14 +2672,14 @@ fn value_to_py_node<'py>(
                 let Value::Obj(id) = v else { unreachable!() };
                 let key = (host.generation, *id);
                 if let Some(p) =
-                    IDENTITY.with(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
+                    with_identity(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
                 {
                     return Ok(p.into_bound(py));
                 }
                 let proxy = Py::new(py, PyrsInstance { target: v.clone() })
                     .map(|p| p.into_any())
                     .map_err(|e| e.to_string())?;
-                IDENTITY.with(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
+                with_identity(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
                 Ok(proxy.into_bound(py))
             }
             Some(PyObj::Instance(i)) => {
@@ -2610,7 +2693,7 @@ fn value_to_py_node<'py>(
                 };
                 let key = (host.generation, *id);
                 if let Some(p) =
-                    IDENTITY.with(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
+                    with_identity(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
                 {
                     return Ok(p.into_bound(py));
                 }
@@ -2621,7 +2704,7 @@ fn value_to_py_node<'py>(
                     Py::new(py, proxy).map(|p| p.into_any())
                 }
                 .map_err(|e| e.to_string())?;
-                IDENTITY.with(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
+                with_identity(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
                 Ok(proxy.into_bound(py))
             }
             // `foreign[1:]` — a mutable container held behind a handle (see
@@ -4131,6 +4214,7 @@ impl PyrsCallable {
         args: &Bound<PyTuple>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        let _entry = crate::host::threads::Entry::new();
         let to_pyerr = |e: String| pyo3::exceptions::PyRuntimeError::new_err(e);
         // Marshal CPython args → pythonrs values (host borrow window).
         let rs_args: Vec<Value> = with_host(|h| {
@@ -4692,6 +4776,7 @@ fn call_err(e: String, outer: Option<Value>) -> pyo3::PyErr {
 /// The CPython frame that made the call is recorded for the duration
 /// ([`CALLBACK_FRAME`]).
 fn run_for_cpython<T>(f: impl FnOnce() -> Result<T, String>) -> PyResult<T> {
+    let _entry = crate::host::threads::Entry::new();
     let outer = with_host(|h| h.exc.clone());
     // SAFETY: every caller is a pymethod, so the GIL is held; the borrowed
     // frame pointer is kept only as an address to compare against.

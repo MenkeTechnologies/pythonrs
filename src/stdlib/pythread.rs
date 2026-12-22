@@ -1,10 +1,13 @@
 //! `_thread` — the threading primitives `threading.py` is built on.
 //!
-//! **pythonrs runs user code on a single thread.** That is a property of the
-//! runtime, not an omission here: the object heap is a `thread_local`, and
-//! generators suspend by switching stacks on the same OS thread. So a thread
-//! started through this module runs its target IMMEDIATELY, to completion, and
-//! is finished by the time `start()` returns.
+//! This is the `_thread` of the libpython-free build and of an embedder's host.
+//! The `python` binary over the CPython bridge uses CPython's own `_thread` and
+//! real threads (see `host::threads`).
+//!
+//! **Here user code runs on a single thread.** The object heap is a
+//! `thread_local` with no lock of its own to hand from thread to thread, so a
+//! thread started through this module runs its target IMMEDIATELY, to
+//! completion, and is finished by the time `start()` returns.
 //!
 //! That is a real semantic difference from CPython and is not papered over.
 //! `Thread.start()` / `join()` / `is_alive()` all behave consistently under it —

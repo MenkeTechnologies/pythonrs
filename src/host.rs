@@ -23,6 +23,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 pub(crate) mod gc;
+pub mod threads;
 
 /// Builtin ids emitted by the compiler and registered on every VM. The compiler
 /// (`compiler.rs`) and the handler table (`builtins.rs::install`) must agree on
@@ -2966,6 +2967,9 @@ pub struct PyHost {
     spare_envs: Vec<Env>,
     /// The collector's bookkeeping: the free list and when to collect next.
     gc: gc::GcState,
+    /// The thread whose execution registers (`frames`, `exc`, …) are the ones
+    /// installed above, and the parked registers of the others. See [`threads`].
+    threads: threads::ThreadStates,
     /// `str()` lines of uncaught user exceptions with their own `__str__`,
     /// computed before the traceback is rendered (see `user_str_lines`).
     pub user_str_lines: HashMap<u32, String>,
@@ -3248,7 +3252,7 @@ thread_local! {
 /// Register a chunk's op-index → span table under its `op_hash`. Called by the
 /// compiler as each chunk is finalized.
 pub fn register_positions(op_hash: u64, table: Vec<Span>) {
-    POSITIONS.with(|p| {
+    threads::with_positions(|p| {
         p.borrow_mut().insert(op_hash, table);
     });
 }
@@ -3256,7 +3260,7 @@ pub fn register_positions(op_hash: u64, table: Vec<Span>) {
 /// The span recorded for op `idx` of the chunk with hash `op_hash`, or
 /// `Span::NONE` if none (unregistered chunk, or a non-caret op).
 pub fn lookup_position(op_hash: u64, idx: usize) -> Span {
-    POSITIONS.with(|p| {
+    threads::with_positions(|p| {
         p.borrow()
             .get(&op_hash)
             .and_then(|t| t.get(idx))
@@ -3389,14 +3393,17 @@ pub fn repr_of(v: &Value) -> String {
 
 /// Run `f` with mutable access to the thread-local host.
 pub fn with_host<R>(f: impl FnOnce(&mut PyHost) -> R) -> R {
-    HOST.with(|h| f(&mut h.borrow_mut()))
+    threads::with_host_cell(|h, me| match threads::borrow(h, me) {
+        Some(mut host) => f(&mut host),
+        None => panic!("host already borrowed"),
+    })
 }
 
 /// [`with_host`] for a caller that may run while the host is already borrowed
 /// (a CPython callback fired from inside a marshalling window): `None` instead
 /// of a double-borrow panic.
 pub fn try_with_host<R>(f: impl FnOnce(&mut PyHost) -> R) -> Option<R> {
-    HOST.with(|h| h.try_borrow_mut().ok().map(|mut host| f(&mut host)))
+    threads::with_host_cell(|h, me| threads::borrow(h, me).map(|mut host| f(&mut host)))
 }
 
 /// Reset the host to a clean slate (fresh module frame).
@@ -3642,6 +3649,7 @@ impl PyHost {
             tb_skip_frame: None,
             spare_envs: Vec::new(),
             gc: gc::GcState::default(),
+            threads: threads::ThreadStates::default(),
             user_str_lines: HashMap::default(),
             stdout_target: None,
             stderr_target: None,
@@ -6311,6 +6319,7 @@ impl PyHost {
     /// into every `sys.flags` object.
     pub fn set_int_max_str_digits(&mut self, n: usize) {
         INT_MAX_STR_DIGITS.with(|c| c.set(n));
+        threads::note_limits();
         // The embedded interpreter converts with the same limit (`json`, `decimal`).
         #[cfg(feature = "stdlib-ffi")]
         crate::ffi::set_int_max_str_digits(n);
@@ -20150,6 +20159,7 @@ pub fn set_recursion_limit(limit: usize) -> Result<(), String> {
         ));
     }
     RECURSION_LIMIT.set(limit);
+    threads::note_limits();
     Ok(())
 }
 
@@ -25177,13 +25187,10 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
     // object, the shutdown bookkeeping). The host-backed pieces stay in the
     // native `_thread_core` arm this module imports from.
     //
-    // Native in BOTH builds, unlike the other shadows: this is not a subset of
-    // CPython's `_thread` but a semantic OVERRIDE. pythonrs's object heap is a
-    // `thread_local` and generators suspend by switching stacks on the same OS
-    // thread, so a target handed to CPython's `_thread.start_new_thread` would
-    // run on a foreign thread whose heap is empty. Serving the native module
-    // keeps `get_ident`/`start_joinable_thread` describing the single thread
-    // user code actually runs on.
+    // The `python` binary over the bridge uses CPython's own `_thread`: its
+    // threads share the program's host under the GIL (see `threads`). An
+    // embedder's host stays on its own thread, so there, and in the
+    // libpython-free build, the native module runs a target inline.
     // `weakref` and `_weakrefset` run from `pylib/` over the native `_weakref`
     // in every build: a native object cannot be weakly referenced by CPython's.
     #[cfg(feature = "stdlib-ffi")]
@@ -25194,7 +25201,7 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
             }
         }
     }
-    if name == "_thread" {
+    if name == "_thread" && !threads::bridged() {
         let src = crate::stdlib::pythread::module_source();
         return run_vendored_module("_thread", src, std::path::Path::new("<_thread>"));
     }

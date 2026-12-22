@@ -14938,7 +14938,11 @@ fn call_time(f: &str, args: Vec<Value>) -> Result<Value, String> {
                 .and_then(|v| with_host(|h| h.num_val(v)))
                 .unwrap_or(0.0);
             if secs > 0.0 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                let d = std::time::Duration::from_secs_f64(secs);
+                #[cfg(feature = "stdlib-ffi")]
+                crate::ffi::allow_threads(|| std::thread::sleep(d));
+                #[cfg(not(feature = "stdlib-ffi"))]
+                std::thread::sleep(d);
             }
             Ok(Value::Undef)
         }
