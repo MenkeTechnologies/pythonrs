@@ -3334,3 +3334,65 @@ class Level(enum.IntEnum):
     LOW = 1
     HIGH = 2
 print(LOW, HIGH + 1, repr(LOW))
+#==#
+# ── a container shared with code CPython runs is one object ──
+import functools, operator, collections, threading, bisect, random, types, copy
+from concurrent.futures import ThreadPoolExecutor
+out=[]; d={}; s=set(); b=bytearray(b'x'); dq=collections.deque([1],3)
+def w(o,dd,ss,bb,q,i): o.append(i); dd[i]=[i]; ss.add(i); bb.append(65); q.append(i)
+with ThreadPoolExecutor(1) as p:
+    fs=[p.submit(w,out,d,s,b,dq,i) for i in range(4)]
+print(out,d,s,b,dq)
+def cb(x): x['a']=1; x.update(b=2); x.pop('z',None); return x
+e={'z':0}; print(operator.call(cb,e) is e, e)
+# closure append while CPython works
+seen=[]
+def key(x): seen.append(x); return -x
+def reg(l): seen.append('r'); l.append(7)
+operator.call(reg,seen); print(seen)
+def nest(o): o['l'].append(1); o['n']['k']=2
+n={'l':[],'n':{}}; l=n['l']; operator.call(nest,n); print(n,l is n['l'],l)
+x=[3,1,2]; al=x; random.seed(1); random.shuffle(x); print(x,al)
+objs=[object(),object()]; k=list(objs); operator.call(lambda q:q.reverse(),objs); print(objs[0] is k[1])
+c=[1]; c.append(c); print(operator.call(lambda q:q is q[1],c)); 
+def boom(q): q.append('b'); raise ValueError('x')
+z=[]
+try: operator.call(boom,z)
+except ValueError as ex: print(z,ex)
+print(operator.call(lambda a,b:a is b,z,z), operator.call(lambda a:a[0] is a[1],[z,z]))
+m=[True,1.0]; operator.call(lambda q:q.__setitem__(0,1),m); print(m)
+def body(ns): ns['z']=1; ns.update(q=2)
+print(types.new_class('Y',(),{},body).q)
+pf=functools.partial(w,out); 
+class Acc:
+    def __call__(self,l): l.append('acc')
+r=[]; operator.call(Acc(),r); print(r)
+g=functools.reduce(lambda a,v:(a.append(v) or a),[1,2,3],[]); print(g)
+o={'b':1,'a':2}; operator.call(lambda q:(q.pop('b'),q.setdefault('b',5)),o); print(list(o.items()))
+print(functools.reduce(lambda a,v:{**a,v:1},'ab',{}))
+#==#
+# ── containers CPython makes, changed by a callback ──
+import json, xml.sax, html.parser, ast, contextlib, itertools, sched, time, argparse, re, sqlite3, shelve, code
+class H(html.parser.HTMLParser):
+    def handle_starttag(self,tag,attrs): attrs.append(('n','1')); print(tag,attrs)
+H().feed('<a b="c">')
+def hook(d): d['h']=1; return d
+print(json.loads('{"a":{"b":1}}',object_hook=hook))
+def dflt(o): return sorted(o)
+print(json.dumps({'s':{2,1}},default=dflt))
+q=sched.scheduler(time.time,time.sleep); log=[]
+q.enter(0,1,log.append,('x',)); q.enter(0.001,1,lambda l:l.append('y'),(log,)); q.run(); print(log)
+ns={'a':1}; exec(compile('b=a+1','x','exec'),ns); print(ns['b'])
+class V(ast.NodeVisitor):
+    def __init__(s): s.n=[]
+    def visit_Name(s,n): s.n.append(n.id)
+v=V(); v.visit(ast.parse('a+b')); print(v.n)
+class T(ast.NodeTransformer):
+    def visit_Constant(s,n): return ast.Constant(n.value*2)
+print(ast.unparse(T().visit(ast.parse('f(1,2)'))))
+db=sqlite3.connect(':memory:')
+class Agg:
+    def __init__(s): s.v=[]
+    def step(s,x): s.v.append(x)
+    def finalize(s): return ','.join(map(str,s.v))
+db.create_aggregate('cat',1,Agg); print(db.execute('select cat(x) from (select 1 x union select 2)').fetchone())

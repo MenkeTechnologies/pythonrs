@@ -10,6 +10,14 @@ written.
 
 ## Implemented (previously listed here as gaps)
 
+- **A container shared with code CPython runs is one object.** A callback was
+  given a fresh copy of every `list`, `dict`, `set`, `bytearray` and `deque` it
+  was passed, so `executor.submit(worker, results)` left `results` empty, a
+  `types.new_class` body wrote into a dict nobody read, and only a positional
+  `list`, `bytearray` or `deque` argument took over what a stdlib call did to
+  it. The two copies are now paired for the call, and for as long as CPython
+  holds its one; a change on either side reaches the other when control passes
+  between them.
 - **Threads run pythonrs code.** `threading.Thread`, `ThreadPoolExecutor`,
   `ThreadingHTTPServer` and everything else that starts a thread on the bridged
   build start a CPython OS thread, and a pythonrs function reached from one
@@ -3025,6 +3033,14 @@ written.
   when its entry table was not compacted in between, which depends on the
   table's spare capacity: `d = {1: 1, 2: 2, 3: 3}; for k in d: d[-k] =
   d.pop(k)` finishes there and raises here.
+- **A container CPython code keeps after a call is matched up only at a
+  callback.** A `list`, `dict`, `set`, `bytearray` or `deque` crosses as a copy,
+  and the two are brought into agreement when the call that passed it returns
+  and when CPython passes it to a pythonrs function (`src/ffi/shared.rs`). A
+  change made at any other time to one that a CPython object holds is not seen
+  on the other side: after `f = functools.partial(len, l)`, `l.append(1)` does
+  not change `f()`, and a store through `collections.ChainMap(d)` does not reach
+  `d`.
 - **A code object's name tables are empty.** `co_names`, `co_consts` and
   `co_cellvars` are `()`, a variable captured by a nested function is listed in
   `co_varnames`, and `co_code` does not exist.

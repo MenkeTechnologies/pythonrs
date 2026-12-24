@@ -15,13 +15,10 @@
 //! `len`, `str`/`repr`, and membership on a `Foreign` route back through here;
 //! pyo3 owns the refcounts and the GIL.
 //!
-//! A by-value mutable-container argument (`list`/`bytearray`/`deque`) is copied
-//! into a fresh CPython object, so an in-place stdlib mutator (`heapq.heapify`,
-//! `random.shuffle`, `struct.pack_into`) would otherwise lose its effect; after
-//! the call the bridge re-reads that object and overwrites the pythonrs heap slot
-//! in place (see `writeback_mutated_args`) so the mutation — and aliases to the
-//! same object — reflect it. Write-back marshals by value only and never
-//! allocates a `Foreign`, so it does not grow the side-table.
+//! A mutable container (`list`/`dict`/`set`/`bytearray`/`deque`) crosses as a
+//! copy; [`shared`] keeps the copy and the original in agreement, so an in-place
+//! stdlib mutator (`heapq.heapify`, `random.shuffle`, `struct.pack_into`) and a
+//! callback that fills a container it was passed both reach the original.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +30,8 @@ use pyo3::types::{
     PyTuple,
 };
 use pyo3::IntoPyObjectExt;
+
+mod shared;
 
 use crate::host::{with_host, PyHost, PyObj};
 use fusevm::Value;
@@ -2185,6 +2184,8 @@ struct BridgeIdentity {
     /// CPython instance of a mirror (by address) → (generation, the instance,
     /// the native instance it became); see [`instance_from_mirror`].
     converted: std::collections::HashMap<usize, (u64, Py<PyAny>, Value)>,
+    /// The mutable containers with a copy on both sides.
+    shared: shared::SharedTable,
 }
 
 thread_local! {
@@ -4304,8 +4305,13 @@ fn invoke_bound(
         return r;
     }
     let traces = with_host(|h| WholeTraces::enter(py, h, args.iter().chain(&h.exc)));
-    let marshalled = with_host(|h| build_call_args(h, py, args, kwargs));
-    let (arg_tuple, kw) = match marshalled {
+    let marshalled = with_host(|h| {
+        // One marshal for the whole call, so an object passed twice is one object.
+        let _scope = MemoScope::enter(&TO_PY_MEMO);
+        let marshalled = build_call_args(h, py, args, kwargs)?;
+        Ok((marshalled, shared::begin_call(h, py)))
+    });
+    let ((arg_tuple, kw), containers) = match marshalled {
         Ok(marshalled) => marshalled,
         Err(e) => {
             traces.leave(false);
@@ -4322,8 +4328,20 @@ fn invoke_bound(
     let _handling = handled.as_ref().and_then(HandledException::enter);
     let result = callable.call(&arg_tuple, kw.as_ref());
     traces.leave(result.is_err());
-    let result = result.map_err(|e| pyerr_to_error(py, &e))?;
-    with_host(|h| {
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            with_host(|h| {
+                let _scope = MemoScope::enter(&FROM_PY_MEMO);
+                shared::settle(h, py, &containers);
+            });
+            let raised = pyerr_to_error(py, &e);
+            drop((e, arg_tuple, kw));
+            shared::release(containers);
+            return Err(raised);
+        }
+    };
+    let value = with_host(|h| {
         // The call returned normally, so any exception that passed through a
         // pythonrs callback underneath it was handled on CPython's side: the
         // frames it unwound through belong to nobody now, and must not be
@@ -4331,18 +4349,22 @@ fn invoke_bound(
         if h.error.is_none() {
             h.reset_traceback();
         }
-        // Reflect any in-place mutation the stdlib call made to a by-value
-        // mutable-container argument (`heapq.heapify(lst)`, `random.shuffle(lst)`,
-        // `struct.pack_into(fmt, buf, …)`) back into the pythonrs object.
-        writeback_mutated_args(h, py, args, &arg_tuple);
-        call_result_to_value(h, py, &result, args, &arg_tuple, kw.as_ref())
-    })
+        // Take over what the call did to the containers it was passed
+        // (`heapq.heapify(lst)`, `random.shuffle(lst)`, `struct.pack_into(fmt,
+        // buf, …)`); one that comes back in the result is the original.
+        let _scope = MemoScope::enter(&FROM_PY_MEMO);
+        shared::settle(h, py, &containers);
+        call_result_to_value(h, py, &result, &arg_tuple, kw.as_ref())
+    });
+    drop((result, arg_tuple, kw));
+    shared::release(containers);
+    value
 }
 
 /// Marshal a call's result, keeping identity where the result is not fresh.
 ///
 /// A call that hands back one of its own (by-value) arguments returns the
-/// pythonrs original, which [`writeback_mutated_args`] has already updated.
+/// pythonrs original, which [`shared::settle`] has already updated.
 /// Otherwise a mutable container is copied only when the call created it: one
 /// that something else still holds (refcount above the result's own
 /// reference) is a live object — `catch_warnings(record=True).__enter__()`
@@ -4354,183 +4376,19 @@ fn call_result_to_value(
     host: &mut PyHost,
     py: Python,
     result: &Bound<PyAny>,
-    args: &[Value],
     arg_tuple: &Bound<PyTuple>,
     kwargs: Option<&Bound<PyDict>>,
 ) -> Result<Value, String> {
-    if let Some(i) = arg_tuple.iter().position(|a| a.is(result)) {
-        if matches!(
-            host.get(&args[i]),
-            Some(PyObj::List(_) | PyObj::Bytearray(_) | PyObj::Deque { .. })
-        ) {
-            return Ok(args[i].clone());
-        }
-        return py_to_value(host, py, result);
-    }
+    let is_arg = arg_tuple.iter().any(|a| a.is(result));
     let is_kwarg = kwargs.is_some_and(|d| d.values().iter().any(|v| v.is(result)));
-    if !is_kwarg && unsafe { pyo3::ffi::Py_REFCNT(result.as_ptr()) } > 1 {
+    if !shared::is_paired(result)
+        && !is_arg
+        && !is_kwarg
+        && unsafe { pyo3::ffi::Py_REFCNT(result.as_ptr()) } > 1
+    {
         return reference_to_value(host, py, result);
     }
     py_to_value(host, py, result)
-}
-
-/// The pythonrs mutable-container kinds whose in-place mutation by a CPython
-/// stdlib call must be copied back after the call. Immutable arguments
-/// (`str`/`tuple`/`frozenset`/`bytes`/scalars), `Foreign` handles (which are the
-/// *same* CPython object — mutations are already visible), and callables never
-/// need write-back.
-#[derive(Clone, Copy)]
-enum MutKind {
-    List,
-    Bytearray,
-    Deque(Option<usize>),
-}
-
-/// For each positional argument that was marshaled by value as a mutable
-/// container, re-read the (possibly mutated) CPython object and overwrite the
-/// existing pythonrs heap slot *in place*, so aliases to the same object observe
-/// the mutation too. Best-effort: a container whose contents don't round-trip to
-/// representable values (a `Foreign` element) is left untouched rather than
-/// re-wrapped — that would allocate a fresh handle and is never what an in-place
-/// mutator produces in practice.
-fn writeback_mutated_args(
-    host: &mut PyHost,
-    py: Python,
-    args: &[Value],
-    arg_tuple: &Bound<PyTuple>,
-) {
-    // Each argument's copy maps back to the argument itself, so a container
-    // that holds one of the arguments (itself included) is rebuilt around the
-    // original rather than recursing through the cycle.
-    let _scope = MemoScope::enter(&FROM_PY_MEMO);
-    let mut mutable = Vec::new();
-    for (i, orig) in args.iter().enumerate() {
-        let kind = match host.get(orig) {
-            Some(PyObj::List(_)) => MutKind::List,
-            Some(PyObj::Bytearray(_)) => MutKind::Bytearray,
-            Some(PyObj::Deque { maxlen, .. }) => MutKind::Deque(*maxlen),
-            _ => continue,
-        };
-        let Ok(cpy) = arg_tuple.get_item(i) else {
-            continue;
-        };
-        remember_from_py(&cpy, orig);
-        mutable.push((orig, cpy, kind));
-    }
-    for (orig, cpy, kind) in mutable {
-        if let Some(obj) = rebuild_mutable(host, py, &cpy, kind) {
-            if let Some(slot) = host.get_mut(orig) {
-                *slot = obj;
-            }
-        }
-    }
-}
-
-/// Rebuild the pythonrs `PyObj` for a mutable container from its CPython object
-/// after an in-place mutation. Returns `None` (skip write-back) if any element is
-/// not representable by value.
-fn rebuild_mutable(
-    host: &mut PyHost,
-    py: Python,
-    cpy: &Bound<PyAny>,
-    kind: MutKind,
-) -> Option<PyObj> {
-    match kind {
-        MutKind::Bytearray => {
-            let ba = cpy.cast::<PyByteArray>().ok()?;
-            Some(PyObj::Bytearray(ba.to_vec()))
-        }
-        MutKind::List => {
-            let items = pure_seq(host, py, cpy)?;
-            Some(PyObj::List(items))
-        }
-        MutKind::Deque(maxlen) => {
-            let items = pure_seq(host, py, cpy)?;
-            Some(PyObj::Deque {
-                items: items.into_iter().collect(),
-                maxlen,
-            })
-        }
-    }
-}
-
-/// Iterate a CPython container and marshal every element by value, yielding
-/// `None` if any element is not representable (so the caller skips write-back).
-fn pure_seq(host: &mut PyHost, py: Python, cpy: &Bound<PyAny>) -> Option<Vec<Value>> {
-    let it = cpy.try_iter().ok()?;
-    let mut out = Vec::new();
-    for item in it {
-        out.push(pure_value(host, py, &item.ok()?)?);
-    }
-    Some(out)
-}
-
-/// A CPython object → pythonrs `Value` *without* the `Foreign` fallback: returns
-/// `None` for anything not representable by value. Used only by write-back, whose
-/// contract is "reflect an in-place mutation losslessly, or leave the object
-/// alone" — never allocate a new `Foreign` handle (that would leak on every call
-/// and change identity). `py_to_value` is the authoritative marshaler and keeps
-/// unrepresentable results as `Foreign`; the two contracts differ, so they stay
-/// separate functions.
-fn pure_value(host: &mut PyHost, py: Python, obj: &Bound<PyAny>) -> Option<Value> {
-    // A container this write-back already reached (an argument itself, when a
-    // list contains itself) is that same pythonrs object.
-    let key = obj.as_ptr() as usize;
-    if let Some(v) = FROM_PY_MEMO.with(|m| m.borrow().seen.get(&key).cloned()) {
-        return Some(v);
-    }
-    if obj.is_none() {
-        return Some(Value::Undef);
-    }
-    if obj.is_exact_instance_of::<PyBool>() {
-        return obj.extract::<bool>().ok().map(Value::Bool);
-    }
-    if obj.is_exact_instance_of::<PyInt>() {
-        return match obj.extract::<i64>() {
-            Ok(n) => Some(Value::Int(n)),
-            Err(_) => big_from_py(obj).ok().map(|b| host.alloc(PyObj::BigInt(b))),
-        };
-    }
-    if obj.is_exact_instance_of::<PyFloat>() {
-        return float_from_py(obj).ok().map(Value::Float);
-    }
-    if obj.is_exact_instance_of::<PyString>() {
-        return obj.extract::<String>().ok().map(|s| host.new_str(s));
-    }
-    if obj.is_exact_instance_of::<PyBytes>() {
-        let b = obj.cast::<PyBytes>().ok()?;
-        return Some(host.alloc(PyObj::Bytes(b.as_bytes().to_vec())));
-    }
-    if obj.is_exact_instance_of::<PyByteArray>() {
-        let b = obj.cast::<PyByteArray>().ok()?;
-        return Some(host.alloc(PyObj::Bytearray(b.to_vec())));
-    }
-    if obj.is_exact_instance_of::<PyList>() {
-        let out = host.new_list(Vec::new());
-        remember_from_py(obj, &out);
-        let items = pure_seq(host, py, obj)?;
-        if let Some(PyObj::List(slot)) = host.get_mut(&out) {
-            *slot = items;
-        }
-        return Some(out);
-    }
-    if obj.is_exact_instance_of::<PyTuple>() {
-        let items = pure_seq(host, py, obj)?;
-        return Some(host.new_tuple(items));
-    }
-    // A pythonrs object that crossed as a proxy is the object it stands for, so
-    // `heapq.heappush(heap, instance)` and `random.shuffle(objs)` leave the
-    // pythonrs list holding the same instances, in their new order.
-    if let Ok(p) = obj.cast::<PyrsInstance>() {
-        return Some(p.borrow().target.clone());
-    }
-    if let Ok(p) = obj.cast::<PyrsCallable>() {
-        return Some(p.borrow().target.clone());
-    }
-    if let Ok(p) = obj.cast::<PyrsIterator>() {
-        return Some(p.borrow().target.clone());
-    }
-    None
 }
 
 #[allow(clippy::type_complexity)]
@@ -4540,8 +4398,6 @@ fn build_call_args<'py>(
     args: &[Value],
     kwargs: &[(String, Value)],
 ) -> Result<(Bound<'py, PyTuple>, Option<Bound<'py, PyDict>>), String> {
-    // One marshal for the whole call, so an object passed twice is one object.
-    let _scope = MemoScope::enter(&TO_PY_MEMO);
     let py_args = marshal_seq(host, py, args)?;
     let arg_tuple = PyTuple::new(py, py_args).map_err(|e| e.to_string())?;
     let kw = if kwargs.is_empty() {
@@ -4814,9 +4670,10 @@ fn call_native(
 ) -> PyResult<Py<PyAny>> {
     let _entry = crate::host::threads::Entry::new();
     // Marshal CPython args → pythonrs values (host borrow window).
+    let mut containers = shared::Callback::default();
     let rs_args: Vec<Value> = with_host(|h| {
         args.iter()
-            .map(|a| py_to_value(h, py, &a))
+            .map(|a| containers.argument(h, py, &a))
             .collect::<Result<_, _>>()
     })
     .map_err(rs_err)?;
@@ -4826,18 +4683,23 @@ fn call_native(
             d.iter()
                 .map(|(k, v)| {
                     let key = k.str().map_err(|e| e.to_string())?.to_string();
-                    Ok((key, py_to_value(h, py, &v)?))
+                    Ok((key, containers.argument(h, py, &v)?))
                 })
                 .collect::<Result<_, String>>()
         })
         .map_err(rs_err)?,
     };
     // Run the fusevm callable with NO host borrow held (invoke re-enters it).
-    let result = run_for_cpython(|| crate::host::invoke(target, rs_args, rs_kwargs))?;
+    let result = run_for_cpython(|| crate::host::invoke(target, rs_args, rs_kwargs));
     // Marshal the result back to a CPython object (host borrow window).
-    with_host(|h| value_to_py(h, py, &result))
-        .map(|b| b.unbind())
-        .map_err(rs_err)
+    with_host(|h| {
+        let _scope = MemoScope::enter(&TO_PY_MEMO);
+        containers.end(h, py, result.as_ref().ok());
+        let result = result?;
+        value_to_py(h, py, &result)
+            .map(|b| b.unbind())
+            .map_err(rs_err)
+    })
 }
 
 impl PyrsCallable {
