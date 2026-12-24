@@ -1305,6 +1305,9 @@ pub enum PyObj {
         /// CPython (`traceback.format_exception(t, v, tb)`) crosses as that
         /// exception's CPython `__traceback__`, advanced `idx` nodes.
         exc: Value,
+        /// The ffi handle of the CPython traceback the innermost of `frames`
+        /// leads into: `tb_next` past it.
+        tail: Option<u32>,
     },
     /// A stack frame object (`tb.tb_frame`, `sys._getframe`). Minimal: the scope
     /// name and current line, with `f_globals` the globals of the module the
@@ -2645,6 +2648,13 @@ impl Frame {
 /// `(filename, scope, line, caret start, caret end)` of a frame a CPython
 /// traceback is synthesized from.
 pub type TbFrameSpec = (String, String, u32, u32, u32);
+
+/// What a CPython traceback is built from: pythonrs frames, outermost first,
+/// and the ffi handle of the CPython traceback they lead into.
+pub struct TbSpec {
+    pub frames: Vec<TbFrameSpec>,
+    pub tail: Option<u32>,
+}
 /// `(filename, line, scope, caret columns)` of a frame a `StackSummary` is
 /// built from.
 pub type SummaryPart = (String, u32, String, Option<(u32, u32)>);
@@ -3089,6 +3099,11 @@ struct GenCell {
     agen_op: Option<AGenOp>,
     /// The defining function's name (used by the un-awaited-coroutine warning).
     func_name: String,
+    /// The defining function, whose code object is `gi_code`.
+    def_id: Option<usize>,
+    /// The iterator a `yield from`/`await` in the body is delegating to
+    /// (`gi_yieldfrom`, `cr_await`). [`delegate`] pins it while it is set.
+    delegate: Option<Value>,
     /// Where the generator object was made: `(module, line)` of the calling
     /// frame, which the un-awaited-coroutine warning names.
     created_at: (usize, u32),
@@ -3194,7 +3209,12 @@ pub enum ExcOrigin {
     /// It is the CPython side of a pythonrs exception that crossed earlier — a
     /// callback's error coming back out of the CPython code that called it —
     /// so it arrives as that same pythonrs exception.
-    Paired(Value),
+    /// `traceback` is the ffi handle of its CPython traceback, which by then
+    /// runs from the CPython code called to the raise: the synthesized entries
+    /// it crossed with, behind the CPython frames it passed on the way back.
+    /// `None` when it has none, or when CPython raised it (its own object then
+    /// keeps the traceback).
+    Paired { exc: Value, traceback: Option<u32> },
     /// CPython raised it: the ffi handle and address of the exception object,
     /// to pair with the pythonrs exception rebuilt from it.
     Raised { handle: u32, addr: usize },
@@ -3794,12 +3814,15 @@ impl PyHost {
 
     /// A generator's `(function name, finished, current line)` for its
     /// `gi_frame`/`gi_code` — the line is the one its suspended frame stopped
-    /// on, 0 before the first resume.
+    /// on, the function's first before the first resume.
     pub fn gen_frame_info(&self, gen: &Value) -> Option<(String, bool, u32)> {
         match self.get(gen) {
             Some(PyObj::Generator { id }) => {
                 let g = &self.generators[*id as usize];
-                let line = g.ctx.frames.last().map_or(0, |f| f.line);
+                let line = match g.ctx.frames.last().map_or(0, |f| f.line) {
+                    0 => g.def_id.map_or(0, |d| self.code_parts(d).firstlineno),
+                    line => line,
+                };
                 Some((g.func_name.clone(), g.done, line))
             }
             _ => None,
@@ -3837,6 +3860,18 @@ impl PyHost {
             qual,
             recv: None,
         });
+        self.builtin_objects.insert(key, v.clone());
+        v
+    }
+
+    /// The code object of function `def_id`: one however often it is read, so
+    /// `f.__code__ is f.__code__` and it works as a dict key.
+    fn code_object(&mut self, def_id: usize) -> Value {
+        let key = format!("code object {def_id}");
+        if let Some(v) = self.builtin_objects.get(&key) {
+            return v.clone();
+        }
+        let v = self.alloc(PyObj::Code { def_id });
         self.builtin_objects.insert(key, v.clone());
         v
     }
@@ -4849,6 +4884,28 @@ impl PyHost {
         } else {
             None
         };
+    }
+    /// The exception now propagating came back out of CPython code with the
+    /// CPython traceback at ffi handle `handle`: the inner end of its trace,
+    /// below the frames it has unwound through since.
+    pub fn resume_cpython_traceback(&mut self, handle: u32) {
+        self.traceback.insert(0, TbEntry::CPython(handle));
+    }
+    /// The uncaught error `err`, when it is a pythonrs exception that came back
+    /// out of CPython code, becomes the exception in flight again, as a handler
+    /// would have found it.
+    pub fn adopt_returned_exception(&mut self, err: &str) {
+        let returned = self.foreign_exc.as_mut().filter(|f| f.line == err);
+        let Some(f) = returned else { return };
+        match f.origin.take() {
+            Some(ExcOrigin::Paired { exc, traceback }) => {
+                if let Some(handle) = traceback {
+                    self.resume_cpython_traceback(handle);
+                }
+                self.exc = Some(exc);
+            }
+            origin => f.origin = origin,
+        }
     }
     /// The innermost frame's current line and span.
     pub fn cur_line_span(&self) -> Option<(u32, Span)> {
@@ -13837,25 +13894,41 @@ impl PyHost {
         }
     }
 
+    /// Whether `v` is a traceback object, native or CPython's.
+    pub fn is_traceback(&self, v: &Value) -> bool {
+        match self.get(v) {
+            Some(PyObj::Traceback { .. }) => true,
+            #[cfg(feature = "stdlib-ffi")]
+            Some(PyObj::Foreign(id)) => crate::ffi::is_traceback(*id),
+            _ => false,
+        }
+    }
+
     /// `e.__traceback__`: the captured `(scope, line)` frames as a traceback
     /// chain, or None if the exception was never propagated through a frame.
     fn exc_traceback(&mut self, recv: &Value) -> Value {
-        let entries: Vec<TbFrame> = match recv {
-            Value::Obj(id) => self
-                .exc_tb
-                .get(id)
-                .map(|fs| {
-                    fs.iter()
-                        .filter_map(|e| match e {
-                            TbEntry::Frame(f) => Some(f.clone()),
-                            TbEntry::CPython(_) => None,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        let mut entries: Vec<TbFrame> = Vec::new();
+        let mut tail = None;
+        for entry in self.frames_of(recv) {
+            match entry {
+                TbEntry::Frame(f) => entries.push(f),
+                TbEntry::CPython(handle) => {
+                    tail = Some(handle);
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "stdlib-ffi")]
+        if tail.is_none() {
+            tail = self
+                .cpython_raised_handle(recv)
+                .and_then(crate::ffi::traceback_handle);
+        }
         if entries.is_empty() {
+            #[cfg(feature = "stdlib-ffi")]
+            if let Some(handle) = tail {
+                return self.alloc(PyObj::Foreign(handle));
+            }
             return Value::Undef;
         }
         let frames = entries
@@ -13867,6 +13940,7 @@ impl PyHost {
             idx: 0,
             entries: Rc::new(entries),
             exc: recv.clone(),
+            tail,
         })
     }
 
@@ -14778,10 +14852,8 @@ impl PyHost {
                 Ok(self.side_dict(id, |k| FUNCTION_DATA_DESCRIPTORS.contains(&k)))
             }
             // `gi_frame` is `None` once the generator has finished, else a
-            // minimal frame (scope name and line); `gi_code` carries the
-            // function's name. `gi_yieldfrom` is NOT here: it needs the
-            // delegated iterator tracked across `yield from`, and reporting
-            // `None` for it would be a wrong answer rather than a missing one.
+            // minimal frame (scope name and line); `gi_code` is the function's
+            // code object, and `gi_yieldfrom` the iterator being delegated to.
             // A coroutine's `cr_*` and an async generator's `ag_*` attributes are
             // the generator's `gi_*` under their own prefix; `<prefix>_state`
             // (3.15) is the state name `inspect.getgeneratorstate` and
@@ -14812,11 +14884,25 @@ impl PyHost {
                     Some(rest @ ("running" | "suspended" | "frame" | "code")) => {
                         self.get_attr_inner(recv, &format!("gi_{rest}"))
                     }
+                    Some("await") => self.get_attr_inner(recv, "gi_yieldfrom"),
+                    // Origin tracking (`sys.set_coroutine_origin_tracking_depth`)
+                    // is off.
+                    Some("origin") if prefix == "cr_" => Ok(Value::Undef),
                     _ => Err(format!(
                         "AttributeError: '{}' object has no attribute '{name}'",
                         self.type_name(recv)
                     )),
                 }
+            }
+            Some(PyObj::Generator { id }) if name == "gi_yieldfrom" => {
+                let delegate = self.generators[*id as usize].delegate.clone();
+                Ok(delegate.unwrap_or(Value::Undef))
+            }
+            Some(PyObj::Generator { id })
+                if name == "gi_code" && self.generators[*id as usize].def_id.is_some() =>
+            {
+                let def_id = self.generators[*id as usize].def_id.unwrap_or_default();
+                Ok(self.code_object(def_id))
             }
             Some(PyObj::Generator { .. }) if matches!(name, "gi_frame" | "gi_code") => {
                 let Some((fname, done, line)) = self.gen_frame_info(recv) else {
@@ -15288,9 +15374,10 @@ impl PyHost {
                 idx,
                 entries,
                 exc,
+                tail,
             }) => {
-                let (frames, idx, entries, exc) =
-                    (frames.clone(), *idx, entries.clone(), exc.clone());
+                let (frames, idx, entries, exc, tail) =
+                    (frames.clone(), *idx, entries.clone(), exc.clone(), *tail);
                 match name {
                     "tb_frame" => {
                         let (n, l) = frames[idx].clone();
@@ -15309,8 +15396,13 @@ impl PyHost {
                                 idx: idx + 1,
                                 entries,
                                 exc,
+                                tail,
                             }))
                         } else {
+                            #[cfg(feature = "stdlib-ffi")]
+                            if let Some(handle) = tail {
+                                return Ok(self.alloc(PyObj::Foreign(handle)));
+                            }
                             Ok(Value::Undef)
                         }
                     }
@@ -17126,9 +17218,7 @@ impl PyHost {
                 ("args" | "__traceback__" | "__cause__" | "__context__", None) => {
                     refuse(&format!("{name} may not be deleted"))
                 }
-                ("__traceback__", Some(v))
-                    if !is_none && !matches!(self.get(v), Some(PyObj::Traceback { .. })) =>
-                {
+                ("__traceback__", Some(v)) if !is_none && !self.is_traceback(v) => {
                     refuse("__traceback__ must be a traceback or None")
                 }
                 ("__cause__", Some(v)) if !is_none && !self.is_exception_value(v) => {
@@ -17932,8 +18022,7 @@ pub fn call_named(
 }
 
 /// The builtins of CPython 3.15 that pythonrs has no native object for: they
-/// exist only in the embedded interpreter's `builtins` module (`aiter`,
-/// `anext`, `breakpoint`, `__build_class__`, `_IncompleteInputError`, 3.15's
+/// exist only in the embedded interpreter's `builtins` module (`breakpoint`, `__build_class__`, `_IncompleteInputError`, 3.15's
 /// `frozendict`, `sentinel` and `ImportCycleError`, and the
 /// `help`/`copyright`/`credits`/`license` objects `site` installs there).
 /// Listing them lets a bare name resolve to one without building the
@@ -17944,8 +18033,6 @@ pub const CPYTHON_ONLY_BUILTINS: &[&str] = &[
     "ImportCycleError",
     "_IncompleteInputError",
     "__build_class__",
-    "aiter",
-    "anext",
     "breakpoint",
     "copyright",
     "credits",
@@ -17962,6 +18049,7 @@ pub fn resolve_builtin(name: &str) -> Option<Value> {
     if let Some(v) = with_host(|h| h.lookup_builtin(name)) {
         return Some(v);
     }
+
     #[cfg(feature = "stdlib-ffi")]
     if CPYTHON_ONLY_BUILTINS.contains(&name) && !with_host(|h| h.has_builtins_namespace()) {
         import_module("builtins").ok()?;
@@ -20169,7 +20257,6 @@ fn recursion_exceeded(depth: usize) -> bool {
 }
 
 /// Execute a user function/closure body on a fresh frame.
-
 pub fn run_user_func(
     fv: &FuncVal,
     self_opt: Option<Value>,
@@ -20264,7 +20351,13 @@ fn call_user_func(
                 file,
             )
         };
-        with_host(|h| h.swap_module(saved_mod));
+        with_host(|h| {
+            if let Some(PyObj::Generator { id }) = h.get(&obj) {
+                let id = *id as usize;
+                h.generators[id].def_id = Some(fv.def_id);
+            }
+            h.swap_module(saved_mod)
+        });
         return Ok(obj);
     }
     // Recursion guard: `sys.getrecursionlimit()` frames, as CPython counts
@@ -21050,7 +21143,7 @@ impl PyHost {
                 Some(d) => Ok(self.new_str(d)),
                 None => Ok(Value::Undef),
             },
-            "__code__" => Ok(self.alloc(PyObj::Code { def_id })),
+            "__code__" => Ok(self.code_object(def_id)),
             // `__kwdefaults__`: the defaults of KEYWORD-ONLY parameters, as a
             // dict, or `None` when there are none. `inspect.signature` reads it
             // for every function it describes.
@@ -22107,6 +22200,10 @@ pub enum TopExit {
 /// line. An uncaught `SystemExit` maps to CPython's exit-code rules; anything
 /// else formats a `Traceback (most recent call last):` block.
 pub fn classify_top_error(err: &str) -> TopExit {
+    with_host(|h| {
+        h.adopt_returned_exception(err);
+        crate::builtins::adopt_raised_group(h, err);
+    });
     let user_line = user_str_lines(err);
     let err = user_line.as_deref().unwrap_or(err);
     with_host(|h| {
@@ -22456,26 +22553,50 @@ impl PyHost {
     /// `traceback.format_tb(tb)`: one string per frame entry from `tb` inward,
     /// each with its source line and carets.
     pub fn traceback_frame_texts(&self, tb: &Value) -> Option<Vec<String>> {
-        let Some(PyObj::Traceback { idx, entries, .. }) = self.get(tb) else {
-            return None;
+        let (native, tail) = self.traceback_parts(tb)?;
+        #[cfg(feature = "stdlib-ffi")]
+        let tail = tail.map(crate::ffi::traceback_lines).unwrap_or_default();
+        #[cfg(not(feature = "stdlib-ffi"))]
+        let tail: Vec<String> = {
+            let _ = tail;
+            Vec::new()
         };
         Some(
-            entries[*idx..]
+            native
                 .iter()
                 .map(|f| self.render_frames(&[TbEntry::Frame(f.clone())]))
+                .chain(tail)
                 .collect(),
         )
+    }
+
+    /// A traceback's pythonrs frames from its own entry inward, and the ffi
+    /// handle of the CPython traceback they lead into.
+    fn traceback_parts(&self, tb: &Value) -> Option<(&[TbFrame], Option<u32>)> {
+        match self.get(tb) {
+            Some(PyObj::Traceback {
+                idx, entries, tail, ..
+            }) => Some((&entries[*idx..], *tail)),
+            #[cfg(feature = "stdlib-ffi")]
+            Some(PyObj::Foreign(id)) if crate::ffi::is_traceback(*id) => Some((&[], Some(*id))),
+            _ => None,
+        }
     }
 
     /// `(filename, lineno, name, caret columns)` for each frame of `tb` from
     /// its own entry inward, the columns as `FrameSummary`'s zero-based UTF-8
     /// byte offsets — what `traceback.extract_tb` is built from.
     pub fn traceback_summary_parts(&self, tb: &Value) -> Option<Vec<SummaryPart>> {
-        let Some(PyObj::Traceback { idx, entries, .. }) = self.get(tb) else {
-            return None;
+        let (native, tail) = self.traceback_parts(tb)?;
+        #[cfg(feature = "stdlib-ffi")]
+        let tail = tail.map(crate::ffi::traceback_summary).unwrap_or_default();
+        #[cfg(not(feature = "stdlib-ffi"))]
+        let tail: Vec<SummaryPart> = {
+            let _ = tail;
+            Vec::new()
         };
         Some(
-            entries[*idx..]
+            native
                 .iter()
                 .map(|f| {
                     let file = match &f.file {
@@ -22496,6 +22617,7 @@ impl PyHost {
                     };
                     (file, f.line, f.name.to_string(), cols)
                 })
+                .chain(tail)
                 .collect(),
         )
     }
@@ -22505,15 +22627,11 @@ impl PyHost {
     /// byte offsets: what a CPython traceback for the exception is built from.
     /// A frame with no caret span covers its whole source line, which
     /// `traceback` draws no carets for.
-    /// The frames a CAUGHT exception passed through, when they are all pythonrs
-    /// frames (none ran inside CPython) — the whole of its traceback, from
-    /// the frame that caught it inward. `None` otherwise.
-    pub fn exc_caught_frames(&self, exc: &Value) -> Option<Vec<TbFrameSpec>> {
+    /// The traceback a CAUGHT exception has, from the frame that caught it
+    /// inward; `None` when it was caught through no frame.
+    pub fn exc_caught_frames(&self, exc: &Value) -> Option<TbSpec> {
         let entries = self.frames_of(exc);
-        if entries.is_empty() || entries.iter().any(|e| matches!(e, TbEntry::CPython(_))) {
-            return None;
-        }
-        Some(self.tb_frame_tuples(&entries))
+        (!entries.is_empty()).then(|| self.tb_spec(&entries))
     }
 
     /// Whether `exc` is the exception now propagating and the frames it has
@@ -22524,7 +22642,7 @@ impl PyHost {
             && matches!((&self.exc, exc), (Some(Value::Obj(a)), Value::Obj(b)) if a == b)
     }
 
-    pub fn exc_traceback_frames(&self, exc: &Value) -> Vec<TbFrameSpec> {
+    pub fn exc_traceback_frames(&self, exc: &Value) -> TbSpec {
         // An exception still propagating (it is crossing into CPython out of a
         // callback) has not had its frames captured yet: they are the ones
         // unwound so far, innermost first.
@@ -22534,14 +22652,28 @@ impl PyHost {
         {
             entries = self.traceback.iter().rev().cloned().collect();
         }
-        self.tb_frame_tuples(&entries)
+        self.tb_spec(&entries)
     }
 
     /// [`Self::exc_traceback_frames`] for the frames unwound so far by the
     /// exception now propagating, whichever object (if any) carries it.
-    pub fn unwound_frames(&self) -> Vec<TbFrameSpec> {
+    pub fn unwound_frames(&self) -> TbSpec {
         let entries: Vec<TbEntry> = self.traceback.iter().rev().cloned().collect();
-        self.tb_frame_tuples(&entries)
+        self.tb_spec(&entries)
+    }
+
+    /// `entries` (outermost first) as a CPython traceback is built from them: a
+    /// CPython one, where there is one, is the whole of the trace from there in
+    /// (see [`Self::resume_cpython_traceback`]).
+    fn tb_spec(&self, entries: &[TbEntry]) -> TbSpec {
+        let tail = entries.iter().enumerate().find_map(|(i, e)| match e {
+            TbEntry::CPython(handle) => Some((i, *handle)),
+            TbEntry::Frame(_) => None,
+        });
+        TbSpec {
+            frames: self.tb_frame_tuples(&entries[..tail.map_or(entries.len(), |(i, _)| i)]),
+            tail: tail.map(|(_, handle)| handle),
+        }
     }
 
     fn tb_frame_tuples(&self, entries: &[TbEntry]) -> Vec<TbFrameSpec> {
@@ -22579,14 +22711,8 @@ impl PyHost {
         }
     }
 
-    /// The `__notes__` lines `TracebackException.format_exception_only` prints
-    /// under an exception's final line: each note of a sequence split on
-    /// newlines, or the `repr` of a `__notes__` that is not a sequence. Empty
-    /// when there are none.
-    fn exc_notes_text(&self, exc: Option<&Value>) -> String {
-        let Some(exc) = exc else {
-            return String::new();
-        };
+    /// An exception's `__notes__`, if it has any.
+    pub fn exc_notes(&self, exc: &Value) -> Option<Value> {
         let notes = match self.get(exc) {
             Some(PyObj::Instance(i)) => self.inst_attr(&i.dict, "__notes__"),
             Some(PyObj::Exception { .. }) => match exc {
@@ -22595,7 +22721,15 @@ impl PyHost {
             },
             _ => None,
         };
-        let Some(notes) = notes.filter(|v| !matches!(v, Value::Undef)) else {
+        notes.filter(|v| !matches!(v, Value::Undef))
+    }
+
+    /// The `__notes__` lines `TracebackException.format_exception_only` prints
+    /// under an exception's final line: each note of a sequence split on
+    /// newlines, or the `repr` of a `__notes__` that is not a sequence. Empty
+    /// when there are none.
+    fn exc_notes_text(&self, exc: Option<&Value>) -> String {
+        let Some(notes) = exc.and_then(|e| self.exc_notes(e)) else {
             return String::new();
         };
         let items: Vec<String> = match self.get(&notes) {
@@ -22686,13 +22820,20 @@ impl PyHost {
         if is_toplevel {
             ctx.depth = 1;
         }
-        if !frames.is_empty() {
+        #[cfg(feature = "stdlib-ffi")]
+        let cpython_frames = cpython
+            .and_then(crate::ffi::traceback_text)
+            .unwrap_or_default();
+        #[cfg(not(feature = "stdlib-ffi"))]
+        let cpython_frames = String::new();
+        if !frames.is_empty() || !cpython_frames.is_empty() {
             ctx.emit(
                 out,
                 "Exception Group Traceback (most recent call last):\n",
                 if is_toplevel { '+' } else { '|' },
             );
             ctx.emit(out, &self.render_frames(frames), '|');
+            ctx.emit(out, &cpython_frames, '|');
         }
         ctx.emit(
             out,
@@ -23345,6 +23486,8 @@ fn make_gen_kind(
             awaiting: false,
             agen_op: None,
             func_name,
+            def_id: None,
+            delegate: None,
             created_at: h.frames.last().map_or((0, 0), |f| (f.module, f.line)),
             gc: gc::GcContext::default(),
         });
@@ -23417,7 +23560,7 @@ fn gen_suspend(v: Value, awaiting: bool) -> Result<Value, String> {
 /// injected via `.throw()`/`.close()`. Plain `yield` collapses `Throw` into an
 /// `Err` (see [`gen_suspend`]); `yield from` inspects it to forward the exception
 /// into the sub-iterator (PEP 380).
-enum Resumed {
+pub enum Resumed {
     Send(Value),
     Throw(Value),
 }
@@ -23442,8 +23585,17 @@ fn gen_suspend_raw(v: Value, awaiting: bool) -> Result<Resumed, String> {
     Ok(Resumed::Send(sent))
 }
 
+/// The ffi handle of a CPython object, `None` for a native value.
+#[cfg(feature = "stdlib-ffi")]
+fn foreign_id(v: &Value) -> Option<u32> {
+    with_host(|h| match h.get(v) {
+        Some(PyObj::Foreign(id)) => Some(*id),
+        _ => None,
+    })
+}
+
 /// One outcome of advancing the sub-iterator during `yield from` delegation.
-enum SubStep {
+pub enum SubStep {
     /// The sub-iterator yielded a value to re-yield from the delegating generator.
     Yield(Value),
     /// The sub-iterator is exhausted; carries its return (`StopIteration.value`).
@@ -23474,6 +23626,10 @@ fn gen_ret_of(it: &Value) -> Value {
 /// delegate takes `.send(s)`; a plain iterator only accepts `next()` and errors
 /// on a non-`None` send (CPython's `AttributeError: … has no attribute 'send'`).
 fn sub_send(it: &Value, is_gen: bool, s: Value) -> Result<SubStep, String> {
+    #[cfg(feature = "stdlib-ffi")]
+    if let Some(id) = foreign_id(it) {
+        return crate::ffi::delegate_send(id, s);
+    }
     if is_gen {
         match gen_resume(it, s)? {
             Some(v) => Ok(SubStep::Yield(v)),
@@ -23497,6 +23653,10 @@ fn sub_send(it: &Value, is_gen: bool, s: Value) -> Result<SubStep, String> {
 /// `.throw`; a plain iterator has none, so the exception is raised in the
 /// delegating frame (PEP 380's `raise _e`).
 fn sub_throw(it: &Value, is_gen: bool, exc: Value) -> Result<SubStep, String> {
+    #[cfg(feature = "stdlib-ffi")]
+    if let Some(id) = foreign_id(it) {
+        return crate::ffi::delegate_throw(id, &exc);
+    }
     if is_gen {
         match gen_throw(it, exc)? {
             Some(v) => Ok(SubStep::Yield(v)),
@@ -23510,6 +23670,11 @@ fn sub_throw(it: &Value, is_gen: bool, exc: Value) -> Result<SubStep, String> {
 /// Forward a `.close()` (GeneratorExit) into a sub-generator, swallowing whatever
 /// it produces (the delegating generator re-raises the GeneratorExit itself).
 fn sub_close(it: &Value, is_gen: bool) {
+    #[cfg(feature = "stdlib-ffi")]
+    if let Some(id) = foreign_id(it) {
+        crate::ffi::delegate_close(id);
+        return;
+    }
     if is_gen {
         let ge = with_host(|h| {
             h.alloc(PyObj::Exception {
@@ -23525,15 +23690,40 @@ fn sub_close(it: &Value, is_gen: bool) {
     }
 }
 
-/// `yield from <it>` delegation (PEP 380): drive the sub-iterator `it`,
+/// Suspend the running coroutine on an `await`, handing `v` to whatever drives
+/// it, and report how it was resumed.
+pub fn suspend_await(v: Value) -> Result<Resumed, String> {
+    gen_suspend_raw(v, true)
+}
+
+/// `yield from <it>`, see [`delegate`].
+pub fn run_yield_from(it: Value) -> Result<Value, String> {
+    delegate(it, false)
+}
+
+/// The delegation `yield from` and (`awaiting`) `await` share (PEP 380, PEP
+/// 492): drive the sub-iterator `it`,
 /// re-yielding each of its values from the delegating generator and forwarding
 /// `.send()` values, `.throw()` exceptions, and `.close()` (GeneratorExit) into
 /// the sub-iterator. Returns the sub-iterator's return value (its
 /// `StopIteration.value`) so `r = yield from sub()` binds correctly.
-pub fn run_yield_from(it: Value) -> Result<Value, String> {
+pub fn delegate(it: Value, awaiting: bool) -> Result<Value, String> {
     // The delegating generator suspends with `it` held here; the collector
     // must reach it.
     let _pin = gc::pin([it.clone()]);
+    let running = CUR_GEN.with(|c| c.get());
+    let set = |to: Option<Value>| {
+        if let Some(id) = running {
+            with_host(|h| h.generators[id as usize].delegate = to);
+        }
+    };
+    set(Some(it.clone()));
+    let r = drive_delegate(it, awaiting);
+    set(None);
+    r
+}
+
+fn drive_delegate(it: Value, awaiting: bool) -> Result<Value, String> {
     let is_gen = with_host(|h| matches!(h.get(&it), Some(PyObj::Generator { .. })));
     // `_y = next(_i)` — the first advance is always a plain `next()`.
     let mut y = match sub_send(&it, is_gen, Value::Undef)? {
@@ -23541,7 +23731,7 @@ pub fn run_yield_from(it: Value) -> Result<Value, String> {
         SubStep::Return(r) => return Ok(r),
     };
     loop {
-        match gen_suspend_raw(y, false)? {
+        match gen_suspend_raw(y, awaiting)? {
             // `_s = yield _y` → `next(_i)` if None, else `_i.send(_s)`.
             Resumed::Send(s) => match sub_send(&it, is_gen, s)? {
                 SubStep::Yield(v) => y = v,
@@ -23561,6 +23751,23 @@ pub fn run_yield_from(it: Value) -> Result<Value, String> {
             }
         }
     }
+}
+
+/// A coroutine runs once: `gen_send_ex`'s refusal to resume a finished one
+/// (Objects/genobject.c).
+fn reject_finished_coroutine(id: u32) -> Result<(), String> {
+    match with_host(|h| h.generators[id as usize].kind) {
+        GenKind::Coroutine => Err("RuntimeError: cannot reuse already awaited coroutine".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether coroutine `v` is suspended inside an `await` of its own.
+pub fn is_being_awaited(v: &Value) -> bool {
+    with_host(|h| match h.get(v) {
+        Some(PyObj::Generator { id }) => h.generators[*id as usize].delegate.is_some(),
+        _ => false,
+    })
 }
 
 /// Whether a generator has been resumed at least once (a fresh generator only
@@ -23595,6 +23802,16 @@ pub fn coro_return_value(gen: &Value) -> Value {
     match with_host(|h| h.get(gen).cloned()) {
         Some(PyObj::Generator { id }) => with_host(|h| h.gen_return_value(id)),
         _ => Value::Undef,
+    }
+}
+
+impl PyHost {
+    /// Which kind of generator `v` is, `None` if it is not one.
+    pub fn gen_kind(&self, v: &Value) -> Option<GenKind> {
+        match self.get(v) {
+            Some(PyObj::Generator { id }) => Some(self.generators[*id as usize].kind),
+            _ => None,
+        }
     }
 }
 
@@ -23644,6 +23861,9 @@ pub fn gen_throw(gen: &Value, exc: Value) -> Result<Option<Value>, String> {
         let g = &h.generators[id as usize];
         (g.started, g.done)
     });
+    if done {
+        reject_finished_coroutine(id)?;
+    }
     if !started || done {
         return Err(raise_value(&exc).unwrap_or_else(|e| e));
     }
@@ -23731,6 +23951,7 @@ pub fn gen_resume(gen: &Value, send: Value) -> Result<Option<Value>, String> {
         _ => return Err(type_error("not a generator")),
     };
     if with_host(|h| h.generators[id as usize].done) {
+        reject_finished_coroutine(id)?;
         // The return value is delivered once, by the resume that finished the
         // generator; resuming a finished one raises a bare `StopIteration`.
         with_host(|h| h.generators[id as usize].ret_value = Value::Undef);
@@ -26213,7 +26434,7 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
                 ("_base_executable", exec_path),
             ]
         }),
-        "asyncio" => with_host(|h| {
+        "asyncio" if !threads::bridged() => with_host(|h| {
             vec![
                 ("run", h.alloc(PyObj::Builtin("asyncio.run".into()))),
                 ("sleep", h.alloc(PyObj::Builtin("asyncio.sleep".into()))),

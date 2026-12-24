@@ -168,7 +168,10 @@ fn an_uncaught_exception_in_a_thread_is_reported() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "on\n");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.starts_with("Exception in thread T1:\nTraceback"), "{err}");
+    assert!(
+        err.starts_with("Exception in thread T1:\nTraceback"),
+        "{err}"
+    );
     let tail = "line 3, in f\n    return x / 0\n           ~~^~~\n\
                 ZeroDivisionError: division by zero\n";
     assert!(err.ends_with(tail), "{err}");

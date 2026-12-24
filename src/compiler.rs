@@ -3018,7 +3018,7 @@ impl Compiler {
         // exactly CPython's semantics. Fold from the innermost item outward.
         let mut cur: Vec<Stmt> = body.to_vec();
         for it in items.iter().rev() {
-            cur = self.desugar_with_single(it, cur, is_async);
+            cur = self.desugar_with_single(it, cur, is_async, self.cur_line);
         }
         self.compile_stmts(b, &cur)
     }
@@ -3041,7 +3041,13 @@ impl Compiler {
     /// `async with` drives `__aenter__`/`__aexit__` through `await`. The third
     /// argument is the exception's `__traceback__`, as CPython's `WITH_EXCEPT_START`
     /// passes it.
-    fn desugar_with_single(&mut self, it: &WithItem, body: Vec<Stmt>, is_async: bool) -> Vec<Stmt> {
+    fn desugar_with_single(
+        &mut self,
+        it: &WithItem,
+        body: Vec<Stmt>,
+        is_async: bool,
+        line: u32,
+    ) -> Vec<Stmt> {
         // The ENTRY call goes through a dot-prefixed sentinel so
         // `host::call_method` runs CPython's protocol check first: `__exit__` is
         // looked up before `__enter__`, so a manager missing its exit half is
@@ -3052,9 +3058,18 @@ impl Compiler {
         } else {
             (".__enter__", "__exit__")
         };
+        // The protocol calls run at the manager's expression: `codegen_with`
+        // gives them the location of `item->context_expr`.
+        let at_manager = |e: Expr| -> Expr {
+            match &it.context {
+                Expr::Spanned(_, sp) => Expr::Spanned(Box::new(e), *sp),
+                _ => e,
+            }
+        };
         let awaited = |e: Expr| -> Expr {
+            let e = at_manager(e);
             if is_async {
-                Expr::Await(Box::new(e))
+                at_manager(Expr::Await(Box::new(e)))
             } else {
                 e
             }
@@ -3126,22 +3141,24 @@ impl Compiler {
                 value: Expr::True,
             }
             .into(),
-            StmtKind::If {
-                test: Expr::UnaryOp(UnOp::Not, Box::new(exit_exc)),
-                body: vec![StmtKind::Raise {
-                    exc: None,
-                    cause: None,
-                }
-                .into()],
-                orelse: vec![],
-            }
-            .into(),
+            Stmt::new(
+                StmtKind::If {
+                    test: Expr::UnaryOp(UnOp::Not, Box::new(exit_exc)),
+                    body: vec![StmtKind::Raise {
+                        exc: None,
+                        cause: None,
+                    }
+                    .into()],
+                    orelse: vec![],
+                },
+                line,
+            ),
         ];
         // finally: if not .hit: .ctx.__exit__(None, None, None)
         let exit_none = awaited(call(&ctx, exit_m, vec![Expr::None, Expr::None, Expr::None]));
         let finalbody: Vec<Stmt> = vec![StmtKind::If {
             test: Expr::UnaryOp(UnOp::Not, Box::new(Expr::Name(hit.clone()))),
-            body: vec![StmtKind::Expr(exit_none).into()],
+            body: vec![Stmt::new(StmtKind::Expr(exit_none), line)],
             orelse: vec![],
         }
         .into()];
@@ -3539,13 +3556,7 @@ impl Compiler {
                 // on the stack (None for plain iteration).
                 // A `.throw()` / `.close()` raises AT this yield, so it carries the
                 // line and the yield's span.
-                let op = b.emit(Op::CallBuiltin(ops::YIELDV, 1), self.cur_line);
-                // A caret is drawn on one line; a `yield` spanning several
-                // carries none, as before its span recorded its end line.
-                let caret = if sp.is_one_line() { sp } else { Span::NONE };
-                let prev = std::mem::replace(&mut self.node_span, caret);
-                self.record_span(op);
-                self.node_span = prev;
+                self.emit_suspend(b, ops::YIELDV, sp);
             }
             Expr::YieldFrom(inner) => {
                 let sp = std::mem::take(&mut self.suspend_span);
@@ -3563,14 +3574,14 @@ impl Compiler {
                 }
                 // `yield from E` — iterate E, yielding each item. The delegating
                 // expression value (the sub-generator's return) is None here.
-                self.compile_yield_from(b, inner)?;
+                self.compile_expr(b, inner)?;
+                self.emit_suspend(b, ops::YIELD_FROM, sp); // [iterable] -> retval
             }
             Expr::Await(inner) => {
                 let sp = std::mem::take(&mut self.suspend_span);
                 // Outside an `async def`, `await` is a compile-time SyntaxError in
                 // CPython — the module-level form used to lower and fail at run
-                // time with `TypeError: object int can't be used in 'await'
-                // expression`, after the program's own output had been printed,
+                // time with a `TypeError`, after the program's own output had been printed,
                 // and `def f(): await 1` was accepted outright.
                 match self.await_scope {
                     AwaitScope::Async => {}
@@ -3594,7 +3605,7 @@ impl Compiler {
                 // suspends the running coroutine (yielding up to the event loop)
                 // until the awaitable settles, then leaves its result.
                 self.compile_expr(b, inner)?;
-                b.emit(Op::CallBuiltin(ops::AWAIT, 1), 0);
+                self.emit_suspend(b, ops::AWAIT, sp);
             }
         }
         Ok(())
@@ -3605,10 +3616,17 @@ impl Compiler {
     /// `.send()` values / `.throw()` exceptions / `.close()` into the
     /// sub-iterator, and leaves the sub-iterator's return value
     /// (its `StopIteration.value`) on the stack.
-    fn compile_yield_from(&mut self, b: &mut ChunkBuilder, iter: &Expr) -> Result<(), String> {
-        self.compile_expr(b, iter)?;
-        b.emit(Op::CallBuiltin(ops::YIELD_FROM, 1), 0); // [iterable] -> retval
-        Ok(())
+    /// Emit the op a `yield`, `yield from` or `await` expression at `sp`
+    /// suspends on. What is thrown in there, or comes out of what it delegates
+    /// to, is raised at that expression.
+    fn emit_suspend(&mut self, b: &mut ChunkBuilder, op: u16, sp: Span) {
+        let op = b.emit(Op::CallBuiltin(op, 1), self.cur_line);
+        // A caret is drawn on one line; an expression spanning several carries
+        // none.
+        let caret = if sp.is_one_line() { sp } else { Span::NONE };
+        let prev = std::mem::replace(&mut self.node_span, caret);
+        self.record_span(op);
+        self.node_span = prev;
     }
 
     fn compile_opt(&mut self, b: &mut ChunkBuilder, e: &Option<Box<Expr>>) -> Result<(), String> {

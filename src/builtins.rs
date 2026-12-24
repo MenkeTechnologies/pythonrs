@@ -2740,6 +2740,7 @@ pub fn same_object(a: &Value, b: &Value) -> bool {
                 || with_host(|h| match (h.get(a), h.get(b)) {
                     (Some(PyObj::Class(m)), Some(PyObj::Class(n))) => m == n,
                     (Some(PyObj::Builtin(m)), Some(PyObj::Builtin(n))) => m == n,
+
                     // `Ellipsis`/`NotImplemented` are singletons: any two
                     // allocations of `...` satisfy `... is ...`.
                     (Some(PyObj::Ellipsis), Some(PyObj::Ellipsis))
@@ -5375,6 +5376,20 @@ fn pattern_error_from(h: &mut host::PyHost, p: crate::sre_parse::PendingPatternE
     e
 }
 
+/// The uncaught error `err`, when it is an exception group CPython raised,
+/// becomes the exception in flight: its report shows the members, which the
+/// error line does not name.
+pub fn adopt_raised_group(h: &mut host::PyHost, err: &str) {
+    let raised = h.foreign_exc.as_ref().is_some_and(|f| {
+        f.line == err && matches!(f.origin, Some(crate::host::ExcOrigin::Raised { .. }))
+    });
+    let class = err.split_once(':').map_or(err, |(class, _)| class);
+    if raised && matches!(class, "ExceptionGroup" | "BaseExceptionGroup") {
+        let exc = synth_exc(h, err);
+        h.exc = Some(exc);
+    }
+}
+
 fn synth_exc(h: &mut host::PyHost, err: &str) -> Value {
     // A syntax error's position rides behind its message (see
     // `parser::split_syntax_error`); it becomes the exception's attributes.
@@ -5435,9 +5450,12 @@ fn synth_exc(h: &mut host::PyHost, err: &str) -> Value {
     let raised = match origin {
         // A pythonrs exception coming back out of the CPython code it crossed
         // into: its trace continues from the frames it had unwound through.
-        Some(crate::host::ExcOrigin::Paired(v)) => {
-            h.continue_traceback(&v, false);
-            return v;
+        Some(crate::host::ExcOrigin::Paired { exc, traceback }) => {
+            match traceback {
+                Some(handle) => h.resume_cpython_traceback(handle),
+                None => h.continue_traceback(&exc, false),
+            }
+            return exc;
         }
         Some(crate::host::ExcOrigin::Raised { handle, addr }) => Some((handle, addr)),
         None => None,
@@ -6499,7 +6517,12 @@ pub fn builtin_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = BUILTIN_FUNCS.to_vec();
     names.extend_from_slice(BUILTIN_TYPES);
     names.push("BaseException");
-    names.extend(EXC_PARENTS.iter().map(|(c, _)| *c));
+    names.extend(
+        EXC_PARENTS
+            .iter()
+            .map(|(c, _)| *c)
+            .filter(|c| !is_foreign_asyncio_exception(c)),
+    );
     names
 }
 
@@ -6511,6 +6534,7 @@ static EXC_NAMES: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
         EXC_PARENTS
             .iter()
             .map(|(c, _)| *c)
+            .filter(|c| !is_foreign_asyncio_exception(c))
             .chain(["BaseException"])
             .collect()
     });
@@ -6519,6 +6543,24 @@ static EXC_NAMES: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
 /// against it on every read.
 static BUILTIN_FUNC_NAMES: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
     std::sync::LazyLock::new(|| BUILTIN_FUNCS.iter().copied().collect());
+
+/// Whether `v`'s type has the asynchronous iteration slot `method`.
+fn answers_async(v: &Value, method: &str) -> bool {
+    if host::is_async_generator(v) {
+        return true;
+    }
+    match with_host(|h| h.get(v).cloned()) {
+        Some(PyObj::Instance(i)) => with_host(|h| h.class_lookup(&i.class, method).is_some()),
+        #[cfg(feature = "stdlib-ffi")]
+        Some(PyObj::Foreign(_)) => raw_getattr(v, method).is_ok(),
+        _ => false,
+    }
+}
+
+/// The builtin exception class `name`, as its static name.
+pub fn exception_class_name(name: &str) -> Option<&'static str> {
+    EXC_NAMES.get(name).copied()
+}
 
 pub fn is_exception_class(name: &str) -> bool {
     EXC_NAMES.contains(name)
@@ -6529,6 +6571,8 @@ pub fn is_known_builtin(name: &str) -> bool {
 }
 
 const BUILTIN_FUNCS: &[&str] = &[
+    "aiter",
+    "anext",
     "print",
     "len",
     "range",
@@ -8521,6 +8565,49 @@ fn call_named_builtin(
                 Some((false, true)) => Ok(with_host(|h| h.new_seq_iter(v.clone()))),
                 _ => with_host(|h| h.make_iter(&v)),
             }
+        }
+        // `builtin_aiter` / `builtin_anext` (Python/bltinmodule.c).
+        "aiter" => {
+            let v = arg0(&args)?;
+            if !answers_async(&v, "__aiter__") {
+                return Err(host::type_error(&format!(
+                    "'{}' object is not an async iterable",
+                    with_host(|h| h.type_name(&v))
+                )));
+            }
+            let it = host::call_method(&v, "__aiter__", vec![], vec![])?;
+            if !answers_async(&it, "__anext__") {
+                return Err(host::type_error(&format!(
+                    "aiter() returned not an async iterator of type '{}'",
+                    with_host(|h| h.type_name(&it))
+                )));
+            }
+            Ok(it)
+        }
+        "anext" => {
+            let v = arg0(&args)?;
+            if !answers_async(&v, "__anext__") {
+                return Err(host::type_error(&format!(
+                    "'{}' object is not an async iterator",
+                    with_host(|h| h.type_name(&v))
+                )));
+            }
+            let out = host::call_method(&v, "__anext__", vec![], vec![])?;
+            let Some(default) = args.get(1) else {
+                return Ok(out);
+            };
+            // `anext_awaitable` (Objects/iterobject.c), as a coroutine.
+            const WITH_DEFAULT: &str = "async def anext(awaitable, default):\n    \
+                try:\n        return await awaitable\n    \
+                except StopAsyncIteration:\n        return default\n";
+            let (src, ns) =
+                with_host(|h| (h.new_str(WITH_DEFAULT), h.new_dict(DictMap::default())));
+            call_builtin_function("exec", vec![src, ns.clone()], vec![])?;
+            let func = with_host(|h| {
+                let key = h.new_str("anext");
+                h.get_item(&ns, &key)
+            })?;
+            host::invoke(&func, vec![out, default.clone()], vec![])
         }
         "next" => {
             let it = arg0(&args)?;
@@ -16078,6 +16165,15 @@ fn call_math_value(
 
 // ── exception hierarchy ──────────────────────────────────────────────────────
 
+/// The exceptions of the native `asyncio`. The bridged `python` binary uses
+/// CPython's module and its classes, where these names mean nothing built in.
+const ASYNCIO_EXCEPTIONS: [&str; 4] = [
+    "CancelledError",
+    "InvalidStateError",
+    "QueueEmpty",
+    "QueueFull",
+];
+
 const EXC_PARENTS: &[(&str, &str)] = &[
     ("Exception", "BaseException"),
     ("ArithmeticError", "Exception"),
@@ -16215,10 +16311,16 @@ pub fn slot_owner(ty: &str, name: &str) -> String {
     }
 }
 
+/// Whether `name` is an `asyncio` exception that is CPython's in this process.
+fn is_foreign_asyncio_exception(name: &str) -> bool {
+    ASYNCIO_EXCEPTIONS.contains(&name) && crate::host::threads::bridged()
+}
+
 fn exc_parent(name: &str) -> Option<&'static str> {
     EXC_PARENTS
         .iter()
         .find(|(c, _)| *c == name)
+        .filter(|(c, _)| !is_foreign_asyncio_exception(c))
         .map(|(_, p)| *p)
 }
 
@@ -16823,9 +16925,7 @@ pub fn type_data_attrs(tn: &str) -> &'static [&'static str] {
         "float" | "complex" => &["real", "imag"],
         "slice" | "range" => &["start", "stop", "step"],
         "property" => &["fget", "fset", "fdel", "__name__", "__isabstractmethod__"],
-        // `gi_yieldfrom` is absent on purpose — see the generator arm of
-        // `PyHost::get_attr`.
-        "generator" | "coroutine" => &[
+        "generator" => &[
             "__name__",
             "__qualname__",
             "gi_running",
@@ -16833,6 +16933,18 @@ pub fn type_data_attrs(tn: &str) -> &'static [&'static str] {
             "gi_frame",
             "gi_code",
             "gi_state",
+            "gi_yieldfrom",
+        ],
+        "coroutine" => &[
+            "__name__",
+            "__qualname__",
+            "cr_await",
+            "cr_code",
+            "cr_frame",
+            "cr_origin",
+            "cr_running",
+            "cr_state",
+            "cr_suspended",
         ],
         "deque" => &["maxlen"],
         "defaultdict" => &["default_factory"],
@@ -19355,8 +19467,7 @@ pub fn call_type_method(
             if name == "with_traceback" {
                 // `BaseException_set_tb`: a traceback object or `None`.
                 let tb = arg0(&args)?;
-                let ok = matches!(tb, Value::Undef)
-                    || with_host(|h| matches!(h.get(&tb), Some(PyObj::Traceback { .. })));
+                let ok = matches!(tb, Value::Undef) || with_host(|h| h.is_traceback(&tb));
                 if !ok {
                     return Err(host::type_error(
                         "__traceback__ must be a traceback or None",

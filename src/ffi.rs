@@ -965,7 +965,26 @@ fn record_foreign_exc(host: &mut PyHost, py: Python, err: &PyErr, line: &str) {
         context,
         suppress_context,
         origin: Some(match paired_exception(host, value.as_any()) {
-            Some(v) => crate::host::ExcOrigin::Paired(v),
+            Some(exc) => {
+                // Notes added on its way through CPython (`json`'s "when
+                // serializing …") are the exception's. Read from its `__dict__`:
+                // a mirror's `__getattr__` would call back into the host.
+                let notes = value
+                    .getattr("__dict__")
+                    .and_then(|d| d.get_item("__notes__"))
+                    .map_err(|e| e.to_string())
+                    .and_then(|notes| py_to_value(host, py, &notes));
+                if let Ok(notes) = notes {
+                    let _ = host.set_attr(&exc, "__notes__", notes);
+                }
+                let theirs =
+                    matches!(&exc, Value::Obj(id) if host.exc_bridge.borrow().foreign.contains(id));
+                let traceback = err.traceback(py).filter(|_| !theirs);
+                crate::host::ExcOrigin::Paired {
+                    exc,
+                    traceback: traceback.map(|tb| store(tb.into_any().unbind())),
+                }
+            }
             None => crate::host::ExcOrigin::Raised {
                 handle: store(value.clone().into_any().unbind()),
                 addr: value.as_ptr() as usize,
@@ -1414,25 +1433,17 @@ fn exc_to_py<'py>(
         // that were running underneath it: those frames go IN FRONT of the
         // ones CPython recorded, so the traceback reads outermost-first.
         if host.exc_propagating_frames(v) {
-            let frames = host.exc_traceback_frames(v);
-            if !frames.is_empty() {
-                let tail = exc.getattr("__traceback__").map_err(|e| e.to_string())?;
-                let _ = exception_helpers(py)
-                    .and_then(|m| m.getattr("with_tb").map_err(|e| e.to_string()))
-                    .and_then(|f| {
-                        f.call1((exc.clone(), frames, tail))
-                            .map_err(|e| e.to_string())
-                    });
-            }
+            let spec = host.exc_traceback_frames(v);
+            let tail = exc.getattr("__traceback__").map_err(|e| e.to_string())?;
+            set_traceback(py, &exc, spec, Some(tail));
         } else if !host.exc_bridge.borrow().foreign.contains(id) {
+            sync_notes(host, py, v, &exc)?;
             // A pythonrs exception that was caught and is going out again
             // (`traceback.TracebackException.from_exception(e)`): its CPython
             // traceback is rebuilt from the frames it was caught through, which
             // include the catching frame.
-            if let Some(frames) = host.exc_caught_frames(v) {
-                let _ = exception_helpers(py)
-                    .and_then(|m| m.getattr("with_tb").map_err(|e| e.to_string()))
-                    .and_then(|f| f.call1((exc.clone(), frames)).map_err(|e| e.to_string()));
+            if let Some(spec) = host.exc_caught_frames(v) {
+                set_traceback(py, &exc, spec, None);
             }
         }
         return Ok(Some(exc));
@@ -1487,18 +1498,51 @@ fn exc_to_py<'py>(
             }
         }
     }
+    sync_notes(host, py, v, &exc)?;
     let handle = store(exc.clone().unbind());
     pair_exception(host, v, &exc, handle, false);
     // The frames it was caught through become a real CPython traceback, so
     // `traceback.TracebackException`, `logging.exception` and `unittest`'s
     // failure report see where it was raised.
-    let frames = host.exc_traceback_frames(v);
-    if !frames.is_empty() {
-        let _ = exception_helpers(py)
-            .and_then(|m| m.getattr("with_tb").map_err(|e| e.to_string()))
-            .and_then(|f| f.call1((exc.clone(), frames)).map_err(|e| e.to_string()));
-    }
+    set_traceback(py, &exc, host.exc_traceback_frames(v), None);
     Ok(Some(exc))
+}
+
+/// Hand the notes `add_note` put on pythonrs exception `v` to its CPython side.
+fn sync_notes(host: &PyHost, py: Python, v: &Value, exc: &Bound<PyAny>) -> Result<(), String> {
+    match host.exc_notes(v) {
+        Some(notes) => exc
+            .setattr("__notes__", value_to_py(host, py, &notes)?)
+            .map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Give `exc` a genuine CPython traceback through `spec`'s frames, leading into
+/// its own CPython tail or, without one, `tail`. Best effort: an exception
+/// without its traceback is still the right exception.
+fn set_traceback(
+    py: Python,
+    exc: &Bound<PyAny>,
+    spec: crate::host::TbSpec,
+    tail: Option<Bound<PyAny>>,
+) {
+    let tail = match spec.tail {
+        Some(handle) => fetch(py, handle).ok(),
+        None => tail,
+    };
+    if spec.frames.is_empty() {
+        if let Some(tb) = tail {
+            let _ = exc.setattr("__traceback__", tb);
+        }
+        return;
+    }
+    let _ = exception_helpers(py)
+        .and_then(|m| m.getattr("with_tb").map_err(|e| e.to_string()))
+        .and_then(|f| {
+            f.call1((exc.clone(), spec.frames, tail))
+                .map_err(|e| e.to_string())
+        });
 }
 
 fn is_exception_type(py: Python, t: &Bound<PyAny>) -> bool {
@@ -2589,9 +2633,17 @@ fn value_to_py_node<'py>(
                 | PyObj::SeqIter { .. },
             ) => {
                 let it = PyrsIterator { target: v.clone() };
-                Py::new(py, it)
-                    .map(|p| p.into_any().into_bound(py))
-                    .map_err(|e| e.to_string())
+                match host.gen_kind(v) {
+                    Some(crate::host::GenKind::Coroutine) => {
+                        Py::new(py, (PyrsCoroutine, it)).map(|p| p.into_any())
+                    }
+                    Some(crate::host::GenKind::AsyncGen) => {
+                        Py::new(py, (PyrsAsyncGen, it)).map(|p| p.into_any())
+                    }
+                    _ => Py::new(py, it).map(|p| p.into_any()),
+                }
+                .map(|p| p.into_bound(py))
+                .map_err(|e| e.to_string())
             }
             // A bare builtin type/function (`int`, `str`, `len`, `sorted`, …)
             // crosses as the REAL CPython object when one exists: so `Optional
@@ -2998,7 +3050,8 @@ fn py_to_value_node(host: &mut PyHost, py: Python, obj: &Bound<PyAny>) -> Result
 }
 
 /// The native name of `obj` when it IS one of CPython's builtin type objects
-/// that pythonrs also implements ([`crate::builtins::BUILTIN_TYPES`]).
+/// that pythonrs also implements ([`crate::builtins::BUILTIN_TYPES`] and the
+/// exception classes: `asyncio.TimeoutError is TimeoutError`).
 fn native_builtin_type(py: Python, obj: &Bound<PyAny>) -> Option<&'static str> {
     if !obj.is_instance_of::<pyo3::types::PyType>() {
         return None;
@@ -3007,7 +3060,8 @@ fn native_builtin_type(py: Python, obj: &Bound<PyAny>) -> Option<&'static str> {
     let native = crate::builtins::BUILTIN_TYPES
         .iter()
         .copied()
-        .find(|n| *n == name)?;
+        .find(|n| *n == name)
+        .or_else(|| crate::builtins::exception_class_name(&name))?;
     let builtin = py.import("builtins").ok()?.getattr(native).ok()?;
     builtin.is(obj).then_some(native)
 }
@@ -4273,18 +4327,291 @@ impl PyrsCallable {
 // pythonrs), so CPython can consume `itertools.takewhile(pred, gen())` and the
 // like without materializing an (possibly infinite) source. Plain `//` (not
 // `///`) so the doc text doesn't become a leaking `__doc__`.
-#[pyclass]
+#[pyclass(subclass)]
 struct PyrsIterator {
     target: Value,
 }
 
+// A pythonrs coroutine: what `asyncio` drives. A class of its own because
+// `__await__` is found on the type, and a generator must not look awaitable.
+#[pyclass(extends = PyrsIterator)]
+struct PyrsCoroutine;
+
+#[pymethods]
+impl PyrsCoroutine {
+    fn __await__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+}
+
+// A pythonrs asynchronous generator. Its awaitables carry the operation they
+// perform when driven.
+#[pyclass(extends = PyrsIterator)]
+struct PyrsAsyncGen;
+
+#[pymethods]
+impl PyrsAsyncGen {
+    fn __aiter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __anext__(slf: PyRef<Self>) -> PyrsAsyncStep {
+        PyrsAsyncStep::new(slf.as_super(), crate::host::AGenOp::Send(Value::Undef))
+    }
+
+    fn asend(slf: PyRef<Self>, py: Python, value: Bound<PyAny>) -> PyResult<PyrsAsyncStep> {
+        let v = with_host(|h| py_to_value(h, py, &value)).map_err(rs_err)?;
+        Ok(PyrsAsyncStep::new(
+            slf.as_super(),
+            crate::host::AGenOp::Send(v),
+        ))
+    }
+
+    #[pyo3(signature = (*args))]
+    fn athrow(slf: PyRef<Self>, py: Python, args: &Bound<PyTuple>) -> PyResult<PyrsAsyncStep> {
+        let exc = pyexc_to_value(py, &normalize_throw_args(py, args)?)?;
+        Ok(PyrsAsyncStep::new(
+            slf.as_super(),
+            crate::host::AGenOp::Throw(exc),
+        ))
+    }
+
+    fn aclose(slf: PyRef<Self>) -> PyrsAsyncStep {
+        PyrsAsyncStep::new(slf.as_super(), crate::host::AGenOp::Close)
+    }
+}
+
+// The awaitable of one `__anext__`/`asend`/`athrow`/`aclose`: driven, it runs
+// the generator's body until it produces a value or ends, passing whatever the
+// body awaits up to the driver meanwhile (`async_gen_asend_iternext`,
+// `Objects/genobject.c`).
+#[pyclass]
+struct PyrsAsyncStep {
+    target: Value,
+    /// The queued operation, until the first step performs it.
+    op: Option<crate::host::AGenOp>,
+    closing: bool,
+}
+
+impl PyrsAsyncStep {
+    fn new(agen: &PyrsIterator, op: crate::host::AGenOp) -> PyrsAsyncStep {
+        PyrsAsyncStep {
+            target: agen.target.clone(),
+            closing: matches!(op, crate::host::AGenOp::Close),
+            op: Some(op),
+        }
+    }
+
+    fn advance(&self, py: Python, op: crate::host::AGenOp) -> PyResult<Py<PyAny>> {
+        use crate::host::{gen_resume, gen_throw, AGenOp};
+        let _entry = crate::host::threads::Entry::new();
+        let agen = PyrsIterator {
+            target: self.target.clone(),
+        };
+        let outer = with_host(|h| h.exc.clone());
+        let stepped = match op {
+            AGenOp::Send(v) => gen_resume(&self.target, v),
+            AGenOp::Throw(exc) => gen_throw(&self.target, exc),
+            AGenOp::Close if !crate::host::gen_started(&self.target) => {
+                with_host(|h| h.close_unstarted_gen(&self.target));
+                Ok(None)
+            }
+            AGenOp::Close => {
+                let exit = with_host(|h| {
+                    h.alloc(PyObj::Exception {
+                        class: "GeneratorExit".into(),
+                        args: vec![],
+                    })
+                });
+                gen_throw(&self.target, exit)
+            }
+        };
+        match stepped {
+            Ok(Some(v)) => {
+                let awaited = crate::host::cur_gen_awaiting(&self.target);
+                let v = with_host(|h| value_to_py(h, py, &v))
+                    .map_err(rs_err)?
+                    .unbind();
+                if awaited {
+                    Ok(v)
+                } else if self.closing {
+                    Err(pyo3::exceptions::PyRuntimeError::new_err(
+                        "async generator ignored GeneratorExit",
+                    ))
+                } else {
+                    Err(pyo3::exceptions::PyStopIteration::new_err((v,)))
+                }
+            }
+            Ok(None) if self.closing => Err(pyo3::exceptions::PyStopIteration::new_err(())),
+            Ok(None) => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(())),
+            Err(e)
+                if self.closing
+                    && (e.starts_with("GeneratorExit") || e.starts_with("StopAsyncIteration")) =>
+            {
+                hand_off_error(outer);
+                Err(pyo3::exceptions::PyStopIteration::new_err(()))
+            }
+            Err(e) => Err(agen.body_err(e, outer)),
+        }
+    }
+}
+
+#[pymethods]
+impl PyrsAsyncStep {
+    fn __await__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __iter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python) -> PyResult<Py<PyAny>> {
+        self.send(py, None)
+    }
+
+    #[pyo3(signature = (value = None))]
+    fn send(&mut self, py: Python, value: Option<Bound<PyAny>>) -> PyResult<Py<PyAny>> {
+        let op = match (self.op.take(), value) {
+            (Some(op), _) => op,
+            (None, None) => crate::host::AGenOp::Send(Value::Undef),
+            (None, Some(v)) => {
+                let v = with_host(|h| py_to_value(h, py, &v)).map_err(rs_err)?;
+                crate::host::AGenOp::Send(v)
+            }
+        };
+        self.advance(py, op)
+    }
+
+    #[pyo3(signature = (*args))]
+    fn throw(&mut self, py: Python, args: &Bound<PyTuple>) -> PyResult<Py<PyAny>> {
+        self.op = None;
+        let exc = pyexc_to_value(py, &normalize_throw_args(py, args)?)?;
+        self.advance(py, crate::host::AGenOp::Throw(exc))
+    }
+
+    fn close(&mut self) {
+        self.op = None;
+    }
+}
+
+/// The iterator `await v` drives when `v` is a CPython object: what its type's
+/// `__await__` returns (`_PyCoro_GetAwaitableIter`). `None` for a native value.
+pub fn awaitable_iter(v: &Value) -> Option<Result<Value, String>> {
+    let id = with_host(|h| match h.get(v) {
+        Some(PyObj::Foreign(id)) => Some(*id),
+        _ => None,
+    })?;
+    Some(Python::attach(|py| {
+        let obj = fetch(py, id)?;
+        let Ok(method) = obj.get_type().getattr("__await__") else {
+            let name = obj.get_type().name().map_err(|e| e.to_string())?;
+            return Err(format!("TypeError: '{name}' object can't be awaited"));
+        };
+        let it = method.call1((obj,)).map_err(|e| pyerr_to_error(py, &e))?;
+        with_host(|h| py_to_value(h, py, &it))
+    }))
+}
+
+/// Resume the CPython iterator at `id` that a native `yield from`/`await`
+/// delegates to: `next(it)`, or `it.send(value)` for a value other than `None`.
+pub fn delegate_send(id: u32, value: Value) -> Result<crate::host::SubStep, String> {
+    Python::attach(|py| {
+        let it = fetch(py, id)?;
+        let r = if matches!(value, Value::Undef) {
+            it.call_method0("__next__")
+        } else {
+            let v = with_host(|h| value_to_py(h, py, &value))?;
+            it.call_method1("send", (v,))
+        };
+        delegate_step(py, r)
+    })
+}
+
+/// Throw `exc` into the CPython iterator at `id`; one without a `throw` leaves
+/// it to be raised in the delegating frame.
+pub fn delegate_throw(id: u32, exc: &Value) -> Result<crate::host::SubStep, String> {
+    Python::attach(|py| {
+        let it = fetch(py, id)?;
+        let throw = match it.getattr("throw") {
+            Ok(t) => t,
+            Err(_) => return Err(crate::host::raise_value(exc).unwrap_or_else(|e| e)),
+        };
+        let e = match exc_value_to_pyerr(exc) {
+            Some(e) => e.into_value(py).into_bound(py).into_any(),
+            None => with_host(|h| value_to_py(h, py, exc))?,
+        };
+        delegate_step(py, throw.call1((e,)))
+    })
+}
+
+/// Close the CPython iterator at `id`, if it can be.
+pub fn delegate_close(id: u32) {
+    Python::attach(|py| {
+        if let Ok(close) =
+            fetch(py, id).and_then(|it| it.getattr("close").map_err(|e| e.to_string()))
+        {
+            let _ = close.call0();
+        }
+    });
+}
+
+/// A resumed CPython iterator's outcome: `StopIteration` carries its result.
+fn delegate_step(py: Python, r: PyResult<Bound<PyAny>>) -> Result<crate::host::SubStep, String> {
+    match r {
+        Ok(v) => with_host(|h| py_to_value(h, py, &v)).map(crate::host::SubStep::Yield),
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) => {
+            let v = e.value(py).getattr("value").map_err(|e| e.to_string())?;
+            with_host(|h| py_to_value(h, py, &v)).map(crate::host::SubStep::Return)
+        }
+        Err(e) => Err(pyerr_to_error(py, &e)),
+    }
+}
+
 #[pymethods]
 impl PyrsIterator {
+    /// The type `types` gives a generator, a coroutine or an asynchronous
+    /// generator, so that `inspect.iscoroutine` and the ABCs, which fall back
+    /// to `__class__`, tell them apart.
+    #[getter(__class__)]
+    fn get_class<'py>(slf: Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        use crate::host::GenKind;
+        let kind = with_host(|h| h.gen_kind(&slf.borrow().target));
+        let name = match kind {
+            Some(GenKind::Generator) => "GeneratorType",
+            Some(GenKind::Coroutine) => "CoroutineType",
+            Some(GenKind::AsyncGen) => "AsyncGeneratorType",
+            None => return Ok(slf.get_type().into_any()),
+        };
+        py.import("types")?.getattr(name)
+    }
+
+    /// Whatever else the native object answers (`__name__`, `cr_code`, …).
+    fn __getattr__(&self, py: Python, name: String) -> PyResult<Py<PyAny>> {
+        match crate::builtins::raw_getattr(&self.target, &name) {
+            Ok(v) => with_host(|h| value_to_py(h, py, &v))
+                .map(|b| b.unbind())
+                .map_err(rs_err),
+            Err(e) => Err(rs_err_typed(e)),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        crate::host::repr_of(&self.target)
+    }
+
     fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {
         slf
     }
 
     fn __next__(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
+        let _entry = crate::host::threads::Entry::new();
+        // A coroutine's result, or a generator's, travels in `StopIteration`.
+        if with_host(|h| h.gen_kind(&self.target)).is_some() {
+            let outer = with_host(|h| h.exc.clone());
+            let step = crate::host::gen_resume(&self.target, Value::Undef);
+            return self.finish_step(py, step, outer).map(Some);
+        }
         match crate::host::iter_step(&self.target).map_err(rs_err_typed)? {
             // `None` from `__next__` raises `StopIteration` in pyo3.
             None => Ok(None),
@@ -4359,6 +4686,7 @@ impl PyrsIterator {
     // coroutine-style helper sends into it.
     #[pyo3(signature = (value = None))]
     fn send(&self, py: Python, value: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        let _entry = crate::host::threads::Entry::new();
         self.require_generator("send")?;
         let sent = match value {
             None => Value::Undef,
@@ -4382,6 +4710,7 @@ impl PyrsIterator {
     // 'builtins.PyrsIterator' object has no attribute 'throw'`.
     #[pyo3(signature = (*args))]
     fn throw(&self, py: Python, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        let _entry = crate::host::threads::Entry::new();
         self.require_generator("throw")?;
         let exc = normalize_throw_args(py, args)?;
         let exc_v = pyexc_to_value(py, &exc)?;
@@ -4393,6 +4722,7 @@ impl PyrsIterator {
     // `contextlib.closing(gen)` and `ExitStack` both call it, as does CPython's
     // own generator finalization.
     fn close(&self) -> PyResult<()> {
+        let _entry = crate::host::threads::Entry::new();
         self.require_generator("close")?;
         if with_host(|h| h.close_unstarted_gen(&self.target)) {
             return Ok(());
@@ -4429,12 +4759,10 @@ impl PyrsIterator {
     /// therefore `str(exc)` — survive the crossing) and from the error string
     /// otherwise. Clears the pythonrs-side error last: ownership moves to CPython.
     fn body_err(&self, e: String, outer: Option<Value>) -> pyo3::PyErr {
-        let err = crate::host::gen_pending_exc(&self.target)
-            .as_ref()
-            .and_then(exc_value_to_pyerr)
-            .unwrap_or_else(|| rs_err_typed(e));
-        hand_off_error(outer);
-        err
+        if let Some(exc) = crate::host::gen_pending_exc(&self.target) {
+            with_host(|h| h.exc = Some(exc));
+        }
+        call_err(e, outer)
     }
 
     /// `send`/`throw`/`close` exist on CPython generators only. A pythonrs `zip`/
@@ -4596,6 +4924,59 @@ fn format_tb_text(py: Python, tb: &Bound<PyAny>) -> Option<String> {
     Some(without_mirror_frames(lines))
 }
 
+/// Whether the CPython object at ffi handle `id` is a traceback.
+pub fn is_traceback(id: u32) -> bool {
+    Python::attach(|py| fetch(py, id).is_ok_and(|o| o.is_instance_of::<pyo3::types::PyTraceback>()))
+}
+
+/// The ffi handle of the `__traceback__` of the CPython exception at `handle`.
+pub fn traceback_handle(handle: u32) -> Option<u32> {
+    Python::attach(|py| {
+        let tb = fetch(py, handle).ok()?.getattr("__traceback__").ok()?;
+        (!tb.is_none()).then(|| store(tb.unbind()))
+    })
+}
+
+/// `traceback.format_tb` of the CPython traceback at ffi handle `handle`.
+pub fn traceback_lines(handle: u32) -> Vec<String> {
+    Python::attach(|py| {
+        fetch(py, handle)
+            .ok()
+            .and_then(|tb| {
+                py.import("traceback")
+                    .and_then(|m| m.call_method1("format_tb", (tb,)))
+                    .and_then(|lines| lines.extract())
+                    .ok()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// `traceback.extract_tb` of the CPython traceback at ffi handle `handle`, as
+/// the parts a native `StackSummary` is built from.
+pub fn traceback_summary(handle: u32) -> Vec<crate::host::SummaryPart> {
+    let read = |py: Python| -> PyResult<Vec<crate::host::SummaryPart>> {
+        let tb = fetch(py, handle).map_err(rs_err)?;
+        py.import("traceback")?
+            .call_method1("extract_tb", (tb,))?
+            .try_iter()?
+            .map(|frame| {
+                let frame = frame?;
+                let col = |name| frame.getattr(name)?.extract::<Option<u32>>();
+                let same_line =
+                    frame.getattr("end_lineno")?.extract::<Option<u32>>()? == col("lineno")?;
+                Ok((
+                    frame.getattr("filename")?.extract()?,
+                    col("lineno")?.unwrap_or(0),
+                    frame.getattr("name")?.extract()?,
+                    col("colno")?.zip(col("end_colno")?).filter(|_| same_line),
+                ))
+            })
+            .collect()
+    };
+    Python::attach(|py| read(py).unwrap_or_default())
+}
+
 /// The formatted frames joined, less those of the `_pyrs_mirror` helper
 /// ([`mirror_helper`]). A mirror's metaclass `__call__` is a pythonrs
 /// implementation detail standing between CPython code and the native class it
@@ -4703,6 +5084,7 @@ fn exc_value_to_pyerr(v: &Value) -> Option<pyo3::PyErr> {
 /// from an earlier caught exception cannot claim this failure), else parse the
 /// class out of pythonrs's terse `"Class: message"` rendering.
 fn call_err(e: String, outer: Option<Value>) -> pyo3::PyErr {
+    with_host(|h| h.adopt_returned_exception(&e));
     let pending = with_host(|h| h.exc.clone());
     let class = pending.as_ref().and_then(|v| {
         with_host(|h| match h.get(v) {
@@ -4737,16 +5119,8 @@ fn call_err(e: String, outer: Option<Value>) -> pyo3::PyErr {
         let handle = with_host(|h| h.cpython_raised_for_err(&e))?;
         Python::attach(|py| {
             let exc = fetch(py, handle).ok()?;
-            let frames = with_host(|h| h.unwound_frames());
-            if !frames.is_empty() {
-                let tail = exc.getattr("__traceback__").ok()?;
-                let _ = exception_helpers(py)
-                    .and_then(|m| m.getattr("with_tb").map_err(|e| e.to_string()))
-                    .and_then(|f| {
-                        f.call1((exc.clone(), frames, tail))
-                            .map_err(|e| e.to_string())
-                    });
-            }
+            let tail = exc.getattr("__traceback__").ok()?;
+            set_traceback(py, &exc, with_host(|h| h.unwound_frames()), Some(tail));
             Some(pyo3::PyErr::from_value(exc))
         })
     });
@@ -4754,15 +5128,8 @@ fn call_err(e: String, outer: Option<Value>) -> pyo3::PyErr {
         // Built from the error string alone: its frames go on as a CPython
         // traceback of their own.
         let err = rs_err_typed(e);
-        let frames = with_host(|h| h.unwound_frames());
-        if !frames.is_empty() {
-            Python::attach(|py| {
-                let exc = err.value(py).clone().into_any();
-                let _ = exception_helpers(py)
-                    .and_then(|m| m.getattr("with_tb").map_err(|e| e.to_string()))
-                    .and_then(|f| f.call1((exc, frames)).map_err(|e| e.to_string()));
-            });
-        }
+        let spec = with_host(|h| h.unwound_frames());
+        Python::attach(|py| set_traceback(py, err.value(py).as_any(), spec, None));
         err
     });
     // Whatever frames it unwound through travelled with it.

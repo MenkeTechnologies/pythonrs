@@ -2956,6 +2956,22 @@ written.
   instance against a plain ABC is now answered by `issubclass(obj.__class__,
   abc)` alone: a class with `__eq__` and no `__hash__` is not `Hashable`.
 
+## Implemented — asyncio in the bridged binary
+- **`import asyncio` in the `python` binary is CPython's `asyncio`**, driving
+  pythonrs coroutines and asynchronous generators, which cross as objects with
+  the coroutine protocol (`send`/`throw`/`close`/`__await__`, `cr_*`/`ag_*`). So
+  streams, subprocesses, `to_thread`, `run_in_executor`, `Runner`,
+  `call_soon_threadsafe` and task cancellation are CPython's own. The
+  `--no-default-features` build and a host embedding the library keep the native
+  loop described next.
+- **`aiter`/`anext`, `gi_yieldfrom`/`cr_await`, and a coroutine that refuses to
+  run twice.** `gi_code`/`cr_code`/`ag_code` is the function's `__code__`, which
+  is one object however often it is read.
+- **An exception that passes through CPython code keeps every frame.** A
+  pythonrs exception raised in a callback (`json.dumps(obj, default=f)`) and
+  coming back out lists the CPython frames in between, in the report and by
+  walking `e.__traceback__`, along with the notes CPython added on the way.
+
 ## Implemented — async/await/asyncio (native fusevm event loop)
 - **`async def` / `await` / `asyncio`.** `async def f()` returns a real coroutine
   object (`type(f()).__name__ == 'coroutine'`; the body does **not** run on call),
@@ -3001,8 +3017,7 @@ written.
   after a lone `\r` is the byte offset here, where CPython returns an opaque
   cookie that encodes its decoder state.
 - **Open from a parity probe against CPython 3.14.8.** Measured, not fixed:
-  `inspect.isgeneratorfunction(f)` raises `cannot pass 'code' to a CPython
-  stdlib call`; a nested unpacking target
+  a nested unpacking target
   (`a, (b, c) = 1, (2,)`) carets the outer target, CPython the inner one.
 - **A builtin container iterator walks a snapshot.** `iter(list)`, `iter(dict)`
   and the other `IterState::Seq`/`DictKeys` cursors copy the items when the
@@ -3023,17 +3038,14 @@ written.
   crossing into CPython gets real traceback objects built from the frames it
   was caught (or unwound) through, and `sys.exc_info()` on the CPython side
   reports the exception pythonrs is handling for the length of a call, so
-  `logging.exception` and `unittest` reports carry the traceback. Frames that
-  ran inside CPython between two pythonrs frames are only shown on the final
-  render, not in the synthesized chain.
+  `logging.exception` and `unittest` reports carry the traceback.
 - **Threads: where a pythonrs thread differs from a CPython one.** On the
   bridged build a program's threads are CPython's, sharing its heap under the
   GIL (see "Implemented"). The GIL changes hands inside CPython calls and
   `time.sleep`, not between pythonrs bytecodes, so a thread computing in pure
   pythonrs code runs on until it makes one; other blocking native operations
-  (reading standard input, an `open()`ed pipe) hold it while they wait. A
-  thread's own `asyncio` loop is separate, but `call_soon_threadsafe` and
-  `run_coroutine_threadsafe` do not exist. The `--no-default-features` build
+  (reading standard input, an `open()`ed pipe) hold it while they wait. The
+  `--no-default-features` build
   and an embedder's host still run a thread's target inline at `start()`.
 - **Pickling across the bridge: what is still not CPython.** A class or function
   defined in an imported program module (not `__main__`) is looked up by CPython's
@@ -3143,15 +3155,7 @@ written.
   out-of-range and surrogate paths share CPython's `chr() arg not in
   range(0x110000)` message. `surrogateescape`/`surrogatepass` handlers are
   likewise not reachable for the same reason.
-- **CPython frames between two pythonrs frames are not listed.** A pythonrs
-  exception raised in a callback that CPython code called
-  (`json.dumps(obj, default=f)` with `f` raising) is caught as itself, but its
-  traceback goes straight from the calling line to `f`, where CPython lists
-  `json/__init__.py` `dumps` → `encoder.py` `encode` → `iterencode` between
-  them. The frames pythonrs captures carry no marker for where the error
-  left for CPython, so the CPython traceback cannot be spliced in there. (An
-  exception CPython itself raised does list its CPython frames — see
-  Implemented.)
+
 - **`dir()` of a native non-type VALUE is short or empty.** `dir()` of the 13
   builtin types (and their values) is CPython's full listing, but the other
   native kinds still come back empty — a function, a bound or unbound method, a
@@ -3364,9 +3368,8 @@ module then raises `ModuleNotFoundError`.
   `gc`, `_json`, `_heapq`, `_bisect`, `cmath`. `select` offers only `select()`
   (no `poll`/`epoll`/`kqueue`), so `selectors` uses its `select`-based class.
   `io.TextIOWrapper` wraps only a file-backed buffer, and takes the buffer's
-  descriptor (the buffer is left closed). `asyncio` is the native event loop
-  in both builds and has no `timeout`, `TaskGroup`, `Semaphore`, `Condition`,
-  `shield` or `to_thread`.
+  descriptor (the buffer is left closed). `asyncio` is the native event loop,
+  with no `Semaphore`, `Condition`, `shield`, `Runner`, streams or subprocesses.
 - **Native in every build**: `math` (constants + a common function fast path;
   in a default build any symbol the native arm lacks — `isqrt`, `trunc`, `comb`,
   `hypot`, … — defers to the real CPython `math` over the FFI bridge), `sys`

@@ -2818,3 +2818,214 @@ for nl in [None, "", "\n", "\r", "\r\n"]:
     with open(p, "rb") as f: print(repr(nl), f.read())
 import shutil
 shutil.rmtree(d)
+#==#
+# ── asyncio: TaskGroup, timeout, cancellation, queues, threads, subprocesses ──
+import asyncio
+async def bad(): raise ValueError('b')
+async def slow(n,d=0.01):
+    await asyncio.sleep(d); return n*2
+async def main():
+    try:
+        async with asyncio.TaskGroup() as tg: tg.create_task(bad())
+    except* ValueError as eg: print(eg.exceptions)
+    try:
+        async with asyncio.timeout(0.02): await asyncio.sleep(5)
+    except TimeoutError as e: print('timeout', type(e), asyncio.TimeoutError is TimeoutError)
+    try: await asyncio.wait_for(slow(1,5),0.02)
+    except asyncio.TimeoutError as e: print('wf', repr(e))
+    t=asyncio.create_task(slow(3,5)); await asyncio.sleep(0); t.cancel('why')
+    try: await t
+    except asyncio.CancelledError as e: print(repr(e), type(e) is asyncio.CancelledError, issubclass(type(e),Exception), t.cancelled())
+    print(await asyncio.gather(slow(1),slow(2),bad(),return_exceptions=True))
+    q=asyncio.Queue(2); await q.put(1)
+    async def cons():
+        while True:
+            x=await q.get(); print('got',x); q.task_done()
+    c=asyncio.create_task(cons())
+    for i in range(4): await q.put(i)
+    await q.join(); c.cancel()
+    await asyncio.gather(c,return_exceptions=True)
+    try: q.get_nowait()
+    except asyncio.QueueEmpty as e: print(repr(e))
+    loop=asyncio.get_running_loop()
+    print(await loop.run_in_executor(None,lambda: 6*7), await asyncio.to_thread(sum,[1,2,3]))
+    f=loop.create_future(); loop.call_later(0.001,f.set_result,9); print(await f)
+    p=await asyncio.create_subprocess_exec('echo','hi',stdout=asyncio.subprocess.PIPE)
+    o,_=await p.communicate(); print(o,p.returncode)
+    done,pend=await asyncio.wait([asyncio.create_task(slow(i,i*0.05)) for i in (0,3)],return_when=asyncio.FIRST_COMPLETED)
+    print(len(done),len(pend))
+    for x in asyncio.as_completed([slow(2,.03),slow(1,.001)]): print(await x)
+    s=asyncio.Semaphore(1); ev=asyncio.Event()
+    async with s: print(s.locked())
+    loop.call_soon(ev.set); await ev.wait(); print(ev.is_set())
+asyncio.run(main())
+#==#
+# ── asynchronous iteration, aiter/anext, coroutine kinds and reuse ──
+import asyncio, contextlib, inspect
+class AI:
+    def __init__(s): s.n=0
+    def __aiter__(s): return s
+    async def __anext__(s):
+        s.n+=1
+        if s.n>3: raise StopAsyncIteration
+        return s.n
+async def ag(n):
+    try:
+        for i in range(n):
+            await asyncio.sleep(0); yield i
+    finally: print('closed')
+@contextlib.asynccontextmanager
+async def cm():
+    print('in'); yield 7; print('out')
+async def main():
+    a=aiter(AI()); print(await anext(a),await anext(a),await anext(a),await anext(a,'d'))
+    g=ag(2); print(await anext(g),await anext(g),await anext(g,'e'))
+    print([x async for x in ag(3)],{x:x async for x in AI()})
+    async with cm() as v: print(v)
+    async with contextlib.aclosing(ag(5)) as g:
+        async for x in g:
+            if x==1: break
+    for f in (lambda: aiter(5), lambda: anext([]), lambda: aiter(), lambda: anext(1,2,3), lambda: aiter(x=1)):
+        try: f()
+        except TypeError as e: print(e)
+    try: await 5
+    except TypeError as e: print(e)
+    c=ag(1); print(inspect.isasyncgen(c),inspect.iscoroutinefunction(ag),inspect.isasyncgenfunction(ag)); await c.aclose()
+    async def two(): return 1
+    k=two(); print(inspect.iscoroutine(k),inspect.isawaitable(k)); await k
+    try: await k
+    except RuntimeError as e: print(e)
+asyncio.run(main())
+#==#
+# ── an uncaught exception out of asyncio.run lists every frame ──
+import asyncio
+async def f():
+    await asyncio.sleep(0)
+    raise ValueError('boom')
+async def g(): await f()
+asyncio.run(g())
+#==#
+# ── an uncaught TaskGroup failure renders its members ──
+import asyncio
+async def f():
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(bad(1)); tg.create_task(bad(2))
+async def bad(n): raise KeyError(n)
+asyncio.run(f())
+#==#
+# ── a Task names its coroutine ──
+import asyncio
+async def bad(): raise ValueError(1)
+async def main():
+    t=asyncio.create_task(bad(),name='n'); print(t.get_name(),t.get_coro().__name__,t.done())
+    await asyncio.wait([t]); print(t); print(repr(t.exception()))
+asyncio.run(main())
+#==#
+# ── asyncio streams over a local server ──
+import asyncio
+async def h(r,w):
+    while (l:=await r.readline()): w.write(l.upper()); await w.drain()
+    w.close()
+async def main():
+    s=await asyncio.start_server(h,'127.0.0.1',0)
+    async with s:
+        r,w=await asyncio.open_connection(*s.sockets[0].getsockname())
+        for i in range(3): w.write(b'x%d\n'%i); await w.drain(); print(await r.readline())
+        w.close(); await w.wait_closed()
+    async def bg(): await asyncio.sleep(1)
+    print(await asyncio.shield(asyncio.sleep(0,'s')))
+    with asyncio.Runner() if 0 else __import__('contextlib').nullcontext(): pass
+asyncio.run(main())
+with asyncio.Runner() as r: print(r.run(asyncio.sleep(0,5)))
+#==#
+# ── coroutine and generator introspection ──
+import inspect,types
+async def bad(): raise ValueError(1)
+def g(): yield 1
+async def a(): yield 1
+c=bad(); x=g(); y=a()
+for o,p in ((c,'cr'),(x,'gi'),(y,'ag')):
+    code=getattr(o,p+'_code'); print(code.co_name, code.co_firstlineno, type(code).__name__, code is type(o) )
+    fr=getattr(o,p+'_frame'); print(fr is None or fr.f_lineno, getattr(o,p+'_running'))
+print(c.cr_code is bad.__code__, x.gi_code==g.__code__)
+print(inspect.getcoroutinestate(c), inspect.getgeneratorstate(x), inspect.getasyncgenstate(y))
+print(c.cr_await, x.gi_yieldfrom, y.ag_await); c.close(); print(inspect.getcoroutinestate(c), c.cr_frame)
+for i in x: pass
+print(inspect.getgeneratorstate(x))
+async def z(): return 1
+k=z()
+try: k.send(None)
+except StopIteration as e: print(e.value)
+for f in (lambda:k.send(None), lambda:k.throw(ValueError)):
+    try: f()
+    except RuntimeError as e: print(e)
+#==#
+# ── await / yield from / __exit__ failures point at their expression ──
+async def f(): raise ValueError('boom')
+async def g():
+    x = 1 + await f()
+def h():
+    y = 2; yield from (1/z for z in [0])
+try: list(h())
+except Exception: import traceback; traceback.print_exc()
+class C:
+    async def __aenter__(s): return s
+    async def __aexit__(s,*a): raise KeyError(2)
+class D:
+    def __enter__(s): return s
+    def __exit__(s,*a): raise KeyError(3)
+async def k():
+    async with C() as c:
+        pass
+        a = 1
+def m():
+    with D() as c:
+        pass
+        a = 1
+try: m()
+except Exception: import traceback; traceback.print_exc()
+try: k().send(None)
+except Exception: import traceback; traceback.print_exc()
+g().send(None)
+#==#
+# ── an exception through CPython code keeps its frames and notes ──
+import json, inspect, traceback
+def g(): yield
+print(inspect.isgeneratorfunction(g))
+def f(o): raise KeyError(o.real)
+def run(): json.dumps([1j], default=f)
+try: run()
+except KeyError as e: print(repr(e)); traceback.print_exc()
+try:
+    try: run()
+    except KeyError as e: raise ValueError('x') from e
+except ValueError: traceback.print_exc()
+import functools
+@functools.lru_cache
+def z(n): return 1/n
+def deep(): return sorted([3,0],key=z)
+try: deep()
+except ZeroDivisionError as e:
+    t=e.__traceback__; n=0
+    while t: print(t.tb_lineno, t.tb_frame.f_code.co_name); t=t.tb_next
+def q(o): 
+    try: raise KeyError(1)
+    except KeyError: raise
+json.dumps([1j],default=q)
+#==#
+# ── frames behind partial/lru_cache/reduce, and notes in logging ──
+import functools, traceback, logging, sys
+logging.basicConfig(stream=sys.stdout,format='%(message)s')
+def z(n): return 1/n
+def t(f):
+    try: f()
+    except ZeroDivisionError as e:
+        tb=e.__traceback__; r=[]
+        while tb: r.append((tb.tb_lineno, tb.tb_frame.f_code.co_name)); tb=tb.tb_next
+        print(r)
+t(lambda: sorted([3,0],key=z)); t(lambda: functools.lru_cache(z)(0)); t(lambda: functools.partial(z,0)())
+t(lambda: list(map(z,[0]))); t(lambda: functools.reduce(lambda a,b:z(0),[1,2])); t(lambda: functools.cache(z)(0))
+try:
+    e=ValueError('v'); e.add_note('n1'); raise e
+except ValueError as x: logging.exception('oops'); x.add_note('n2'); print(traceback.format_exc()); logging.exception('again')
+print((lambda:0).__code__==(lambda:0).__code__, z.__code__==z.__code__, {z.__code__:1}[z.__code__])

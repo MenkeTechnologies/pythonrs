@@ -614,7 +614,16 @@ pub fn await_value(x: Value) -> Result<Value, String> {
     }
     // A coroutine: delegate into it (yield-from), forwarding its yields up.
     if host::is_coroutine(&x) {
-        return drive_delegate(&x);
+        if host::is_being_awaited(&x) {
+            return Err("RuntimeError: coroutine is being awaited already".into());
+        }
+        return host::delegate(x, true);
+    }
+    // A CPython awaitable: a coroutine, or whatever its type's `__await__`
+    // gives.
+    #[cfg(feature = "stdlib-ffi")]
+    if let Some(it) = crate::ffi::awaitable_iter(&x) {
+        return host::delegate(it?, true);
     }
     // A custom awaitable: `__await__()` returns an iterator/generator to drive.
     let has_await = with_host(|h| match h.get(&x) {
@@ -623,10 +632,10 @@ pub fn await_value(x: Value) -> Result<Value, String> {
     });
     if has_await {
         let it = host::call_method(&x, "__await__", vec![], vec![])?;
-        return drive_delegate(&it);
+        return host::delegate(it, true);
     }
     Err(host::type_error(&format!(
-        "object {} can't be used in 'await' expression",
+        "'{}' object can't be awaited",
         with_host(|h| h.type_name(&x))
     )))
 }
@@ -662,7 +671,10 @@ fn drive_async_gen(agen: &Value) -> Result<Value, String> {
                 if host::cur_gen_awaiting(agen) {
                     // `await` inside the async gen: `y` is a Future — forward it
                     // up to the loop (suspending the outer coroutine), then retry.
-                    host::gen_yield_awaiting(y)?;
+                    // An exception thrown in there belongs to the body.
+                    if let host::Resumed::Throw(exc) = host::suspend_await(y)? {
+                        pending = Some(host::AGenOp::Throw(exc));
+                    }
                 } else if closing {
                     // The body `yield`ed while being closed — that is an error.
                     return Err("RuntimeError: async generator ignored GeneratorExit".to_string());
@@ -736,23 +748,6 @@ pub fn async_gen_method(recv: &Value, name: &str, args: Vec<Value>) -> Result<Va
         _ => Err(format!(
             "AttributeError: 'async_generator' object has no attribute '{name}'"
         )),
-    }
-}
-
-/// Delegate into a sub-coroutine / `__await__` iterator: pump it, forwarding
-/// each yielded value (ultimately a Future) up to our own resumer.
-fn drive_delegate(sub: &Value) -> Result<Value, String> {
-    let mut send = Value::Undef;
-    loop {
-        match host::gen_resume(sub, send) {
-            Ok(Some(y)) => {
-                // Forward the yield up to the loop; the sent value is ignored
-                // (Futures publish their result on the object, not via send).
-                send = host::gen_yield_awaiting(y)?;
-            }
-            Ok(None) => return Ok(host::coro_return_value(sub)),
-            Err(e) => return Err(e),
-        }
     }
 }
 

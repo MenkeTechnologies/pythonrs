@@ -26,7 +26,7 @@
 
 use super::{
     gc, ForeignExc, Frame, GenContext, HashMap, KwSpreadError, PyHost, Span, SuggestCtx, TbEntry,
-    HOST, INT_MAX_STR_DIGITS, POSITIONS, RECURSION_LIMIT, VM_POOL,
+    HOST, INT_MAX_STR_DIGITS, POSITIONS, RECURSION_LIMIT,
 };
 use std::cell::{Cell, RefCell, RefMut};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -275,8 +275,10 @@ impl PyHost {
 /// ends, the thread may be about to exit: its registers are dropped, and so is
 /// its VM pool, whose chunks are reference-counted with the program's and must
 /// not be released by the thread's own teardown, which runs without the GIL.
+#[cfg(feature = "stdlib-ffi")]
 pub(crate) struct Entry(());
 
+#[cfg(feature = "stdlib-ffi")]
 impl Entry {
     pub(crate) fn new() -> Entry {
         DEPTH.set(DEPTH.get() + 1);
@@ -284,11 +286,12 @@ impl Entry {
     }
 }
 
+#[cfg(feature = "stdlib-ffi")]
 impl Drop for Entry {
     fn drop(&mut self) {
         DEPTH.set(DEPTH.get() - 1);
         if DEPTH.get() == 0 && adopted().is_some() {
-            VM_POOL.with(|p| p.borrow_mut().clear());
+            super::VM_POOL.with(|p| p.borrow_mut().clear());
             super::with_host(|h| {
                 h.install_registers(Registers::fresh());
                 h.set_current_thread(NOBODY);
