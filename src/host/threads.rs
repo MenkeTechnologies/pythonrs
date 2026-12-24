@@ -21,7 +21,7 @@
 //! collector's record of running VMs belong to one thread, and a switch can
 //! happen under any bridged call. Every host borrow names the borrowing thread,
 //! and the first borrow after a switch parks the other thread's registers and
-//! installs its own ([`PyHost::switch_thread`]). A program that starts no
+//! installs its own (`PyHost::switch_thread`). A program that starts no
 //! thread pays one integer comparison per borrow.
 
 use super::{

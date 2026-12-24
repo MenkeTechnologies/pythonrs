@@ -1491,8 +1491,8 @@ impl Parser {
         let mut out = Vec::new();
         let mut depth = 0i32;
         let mut start = a;
-        for i in a..=b.min(self.toks.len() - 1) {
-            match &self.toks[i].tok {
+        for (i, token) in self.toks.iter().enumerate().take(b + 1).skip(a) {
+            match &token.tok {
                 Tok::Op(o) if matches!(o.as_str(), "(" | "[" | "{") => depth += 1,
                 Tok::Op(o) if matches!(o.as_str(), ")" | "]" | "}") => depth -= 1,
                 Tok::Op(o) if o == "," && depth == 0 => {

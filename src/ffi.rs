@@ -16,7 +16,7 @@
 //! pyo3 owns the refcounts and the GIL.
 //!
 //! A mutable container (`list`/`dict`/`set`/`bytearray`/`deque`) crosses as a
-//! copy; [`shared`] keeps the copy and the original in agreement, so an in-place
+//! copy; `shared` keeps the copy and the original in agreement, so an in-place
 //! stdlib mutator (`heapq.heapify`, `random.shuffle`, `struct.pack_into`) and a
 //! callback that fills a container it was passed both reach the original.
 

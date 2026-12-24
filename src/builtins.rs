@@ -16450,7 +16450,7 @@ pub(crate) fn exception_isa(exc_class: &str, want: &str, h: &host::PyHost) -> bo
     // A BUILTIN type is never one of these: `int`, `str` and friends are known
     // not to be exceptions, and answering `isinstance(1, Exception)` with True
     // is simply wrong.
-    if want == "Exception"
+    want == "Exception"
         && !is_exception_class(exc_class)
         && !h.classes.contains_key(exc_class)
         && !is_type_object_name(exc_class)
@@ -16459,10 +16459,6 @@ pub(crate) fn exception_isa(exc_class: &str, want: &str, h: &host::PyHost) -> bo
             exc_class,
             "NoneType" | "function" | "module" | "method" | "builtin_function_or_method"
         )
-    {
-        return true;
-    }
-    false
 }
 
 /// `isinstance(v, cls)` honoring a metaclass `__instancecheck__` override and a
@@ -16732,7 +16728,7 @@ const ITER_PROTOCOL_TYPES: &[&str] = &[
     "callable_iterator",
 ];
 
-/// A lazy iterator type: one of [`ITER_PROTOCOL_TYPES`], an `itertools` type, or
+/// A lazy iterator type: one of `ITER_PROTOCOL_TYPES`, an `itertools` type, or
 /// a builtin container's own iterator (`list_iterator`, `dict_keyiterator`,
 /// `list_reverseiterator`, …).
 /// The iterator types with a `__length_hint__`.

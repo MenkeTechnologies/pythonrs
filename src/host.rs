@@ -23921,7 +23921,7 @@ pub fn foreign_binop(tag: i64, a: &Value, b: &Value) -> Option<Result<Value, Str
 
 /// How a suspended generator was resumed: a `.send()` value or an exception
 /// injected via `.throw()`/`.close()`. Plain `yield` collapses `Throw` into an
-/// `Err` (see [`gen_suspend`]); `yield from` inspects it to forward the exception
+/// `Err` (see `gen_suspend`); `yield from` inspects it to forward the exception
 /// into the sub-iterator (PEP 380).
 pub enum Resumed {
     Send(Value),
