@@ -3029,3 +3029,308 @@ try:
     e=ValueError('v'); e.add_note('n1'); raise e
 except ValueError as x: logging.exception('oops'); x.add_note('n2'); print(traceback.format_exc()); logging.exception('again')
 print((lambda:0).__code__==(lambda:0).__code__, z.__code__==z.__code__, {z.__code__:1}[z.__code__])
+#==#
+# ── a loop over a list sees the list as it is now ──
+L = [1, 2, 3, 4]
+for x in L:
+    L.remove(x)
+print(L)
+queue = [0]
+for x in queue:
+    if x < 5:
+        queue.append(x + 1)
+print(queue)
+it = iter(L)
+L.append(9)
+print(list(it), list(it))
+L.append(10)
+print(list(it))
+r = reversed(L)
+next(r)
+L.append(11)
+print(list(r))
+b = bytearray(b'ab')
+for c in b:
+    if len(b) < 5:
+        b.append(c + 2)
+print(b, [i for i in zip(L, map(str, L))])
+#==#
+# ── a dict, set or deque changed under its iterator refuses to go on ──
+from collections import deque, OrderedDict
+def grow(kind, c, change):
+    it = iter(c)
+    try:
+        for n, x in enumerate(it):
+            change(c, x)
+            if n > 10:
+                break
+        print(kind, 'finished', c)
+    except RuntimeError as e:
+        print(kind, e)
+        try:
+            print(next(it, 'end'))
+        except RuntimeError as e:
+            print('again', e)
+grow('dict', {1: 1}, lambda d, k: d.update({k + 1: 1}))
+grow('del', {1: 1, 2: 2}, lambda d, k: d.pop(k))
+grow('rekey', {1: 1, 2: 2}, lambda d, k: d.update({-k: d.pop(k)}))
+grow('value', {1: 1, 2: 2}, lambda d, k: d.update({k: 0}))
+grow('set', {1}, lambda s, k: s.add(k + 1))
+grow('deque', deque([1, 2]), lambda q, k: q.append(k))
+grow('rotate', deque([1, 2, 3]), lambda q, k: q.rotate(1))
+d = {1: 1, 2: 2}
+try:
+    for k, v in d.items():
+        d[k * 10] = v
+except RuntimeError as e:
+    print(e)
+try:
+    for k in reversed(d):
+        del d[k]
+except RuntimeError as e:
+    print(e)
+print([k for k in list(d) if d.pop(k)], d)
+#==#
+# ── the length hint of the container iterators ──
+import operator
+from collections import deque
+for c in ([1, 2, 3], (1, 2), {1: 1}, {1, 2}, 'abc', b'ab', bytearray(b'x'), range(1, 10, 3),
+          range(5, 0, -2), {1: 2}.items(), deque([1, 2]), [], range(0)):
+    it = iter(c)
+    before = it.__length_hint__()
+    next(it, None)
+    print(type(it).__name__, before, it.__length_hint__(), operator.length_hint(it))
+r = reversed([1, 2, 3])
+next(r)
+print(r.__length_hint__(), hasattr(iter([]), '__length_hint__'), hasattr(map(str, []), '__length_hint__'))
+class S:
+    def __len__(self): return 4
+    def __getitem__(self, i): return i
+it = iter(S())
+next(it)
+print(operator.length_hint(it), operator.length_hint(x for x in 'ab'))
+#==#
+# ── an enum body goes through its metaclass's namespace ──
+from enum import Enum, Flag, IntEnum, IntFlag, StrEnum, auto, unique
+class P(Flag):
+    R = auto()
+    W = auto()
+    X = auto()
+    RW = R | W
+    ALL = RW | X
+print(list(P), P.RW, P.ALL.value, P.R | P.X, P.RW in P.ALL)
+class I(IntFlag):
+    A = auto()
+    B = A << 1
+    C = A | B
+print(I.C, I.B.value, I.A | 8)
+class Color(Enum):
+    _ignore_ = ['i']
+    RED = 1
+    GREEN = RED + 1
+    names = {'r': RED}
+    def __str__(self):
+        return self.name.lower()
+print(list(Color), Color.RED, Color.names.value, Color.__qualname__)
+try:
+    class Bad(Enum):
+        A = 1
+        A = 2
+except TypeError as e:
+    print(e)
+class Outer:
+    class Inner(StrEnum):
+        ONE = auto()
+print(Outer.Inner.__qualname__, repr(Outer.Inner.ONE), Outer.Inner.ONE == 'one')
+#==#
+# ── operators a class inherits from an abstract base ──
+from collections.abc import MutableSequence, MutableSet, MutableMapping
+class L(MutableSequence):
+    def __init__(self, *a): self.d = list(a)
+    def __getitem__(self, i): return self.d[i]
+    def __setitem__(self, i, v): self.d[i] = v
+    def __delitem__(self, i): del self.d[i]
+    def __len__(self): return len(self.d)
+    def insert(self, i, v): self.d.insert(i, v)
+l = same = L(1, 2)
+l += [3]
+l += 'x'
+print(l is same, l.d)
+class S(MutableSet):
+    def __init__(self, it=()): self.d = dict.fromkeys(it)
+    def __contains__(self, x): return x in self.d
+    def __iter__(self): return iter(self.d)
+    def __len__(self): return len(self.d)
+    def add(self, x): self.d[x] = None
+    def discard(self, x): self.d.pop(x, None)
+    def __repr__(self): return f'S{list(self.d)}'
+a = S([1, 2, 3])
+print(a & S([2, 3]), a | {9}, a - S([1]), a ^ S([1, 4]), {1, 2} & a)
+b = a
+b |= S([5])
+b &= {2, 5}
+b -= {2}
+print(a, a is b, a <= S([5, 6]))
+class M(MutableMapping):
+    def __init__(self): self.d = {}
+    def __getitem__(self, k): return self.d[k]
+    def __setitem__(self, k, v): self.d[k] = v
+    def __delitem__(self, k): del self.d[k]
+    def __len__(self): return len(self.d)
+    def __iter__(self): return iter(self.d)
+m = M()
+m.update(a=1, b=2)
+print(dict(m), {**m}, m == {'a': 1, 'b': 2}, sorted(m.items()))
+#==#
+# ── str and repr of the exceptions the stdlib raises ──
+import configparser, json, subprocess, urllib.error
+def show(f):
+    try:
+        f()
+    except Exception as e:
+        print(str(e), '|', repr(e), '|', f'{e}')
+show(lambda: subprocess.run(['false'], check=True))
+show(lambda: configparser.ConfigParser().get('a', 'b'))
+show(lambda: json.loads('{'))
+def http():
+    raise urllib.error.HTTPError('http://x', 404, 'NF', {}, None)
+show(http)
+class My(subprocess.CalledProcessError):
+    pass
+def my():
+    raise My(3, 'cmd')
+show(my)
+#==#
+# ── unittest, doctest and exec see the program's module ──
+"""
+>>> add(1, 2)
+3
+>>> add('a', 1)
+Traceback (most recent call last):
+TypeError: can only concatenate str (not "int") to str
+"""
+import doctest, io, sys, unittest
+def add(a, b):
+    """
+    >>> add(2, 2)
+    4
+    """
+    return a + b
+print(doctest.testmod())
+class T(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): print('class')
+    def test_ok(self): self.assertEqual(add(1, 1), 2)
+    def test_fail(self): self.assertEqual(add(1, 1), 3)
+    def test_error(self): raise KeyError('z')
+    def test_sub(self):
+        for i in (1, 2):
+            with self.subTest(i=i):
+                self.assertLess(i, 2)
+    @unittest.skip('no')
+    def test_skip(self): pass
+import __main__
+s = unittest.defaultTestLoader.loadTestsFromModule(__main__)
+r = s.run(unittest.TestResult())
+print(r.testsRun, len(r.errors), len(r.failures), len(r.skipped))
+for case, text in r.failures + r.errors:
+    print(case, [line.strip() for line in text.splitlines() if '^' in line or 'Error' in line])
+print(vars(__main__)['add'] is add, 'T' in dir(__main__))
+#==#
+# ── a callable object is callable from the stdlib ──
+import functools, inspect, json, operator
+from concurrent.futures import ThreadPoolExecutor
+class D:
+    def __call__(self, *a, k=0): return ['d', len(a), k]
+class DI(D):
+    def __index__(self): return 2
+class N:
+    pass
+d = D()
+print(json.dumps({1: N()}, default=d), functools.reduce(d, [1, 2, 3]), operator.call(DI(), 1, k=2))
+print(operator.index(DI()), functools.lru_cache(d)(3), inspect.signature(d))
+with ThreadPoolExecutor(1) as p:
+    print(p.submit(d, 1, 2).result(), list(p.map(d, [1, 2])))
+try:
+    operator.call(N())
+except TypeError as e:
+    print('not callable')
+#==#
+# ── inspect on the program's classes, functions and frames ──
+import functools, inspect, sys, types
+class A:
+    def __init__(self, a, b=2, *c, d: int = 3, **e): pass
+    def m(self, x, /, y): return 1
+    @classmethod
+    def c(cls, z): pass
+    @staticmethod
+    def s(q=1): pass
+class B(A): pass
+class N:
+    def __new__(cls, x): return object.__new__(cls)
+class E: pass
+def f(a, b: int = 1, *args, k, **kw) -> str: pass
+@functools.wraps(f)
+def w(*a, **k): pass
+for o in (A, B, A.m, A(1).m, A.c, A.s, N, E, functools.partial(A.m, 1), lambda x, *, y=2: 0, w):
+    print(inspect.signature(o))
+print(f.__globals__ is globals(), 'f' in f.__globals__, isinstance(f.__code__, types.CodeType))
+def who():
+    return inspect.stack()[1].function, inspect.currentframe().f_back.f_code.co_name, inspect.currentframe().f_lineno
+def caller(): return who()
+print(caller(), isinstance(sys._getframe(), types.FrameType))
+print(eval('N.__name__', globals()), sorted(k for k in globals() if k in 'ABN'), '__cached__' in globals())
+import timeit
+print(timeit.timeit('f(1, k=2)', globals=globals(), number=2) >= 0)
+#==#
+# ── an exception's whole trace and chain, on either side ──
+import contextlib, io, json, logging, sys, traceback
+def names(tb): return [f.name for f in traceback.extract_tb(tb)]
+@contextlib.contextmanager
+def cm():
+    try:
+        yield
+    except Exception:
+        print('cm', names(sys.exc_info()[2]))
+def g():
+    try:
+        yield 1
+    except Exception as e:
+        print('g', names(e.__traceback__))
+        yield 2
+def h(): raise KeyError(1)
+def k():
+    with cm():
+        h()
+    with cm():
+        json.loads('{')
+    i = g()
+    next(i)
+    try:
+        h()
+    except KeyError as e:
+        i.throw(e)
+        print('k', names(e.__traceback__))
+k()
+def chained():
+    try:
+        json.loads('{')
+    except ValueError as e:
+        raise RuntimeError('outer') from e
+log = io.StringIO()
+logging.basicConfig(stream=log, format='%(message)s')
+try:
+    chained()
+except RuntimeError:
+    logging.exception('failed')
+text = log.getvalue()
+print([line for line in text.splitlines() if 'Error' in line or line.startswith('The above')])
+print(text.count(' in chained'), text.count(' in loads'))
+#==#
+# ── names a decorator puts into the program's module ──
+import enum
+@enum.global_enum
+class Level(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+print(LOW, HIGH + 1, repr(LOW))

@@ -24,6 +24,7 @@
 //! allocates a `Foreign`, so it does not grow the side-table.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use pyo3::prelude::*;
@@ -370,32 +371,165 @@ fn preload_unlocked_probes() {
 }
 
 /// CPython's `__main__` is the embedded interpreter's own, empty module, while
-/// the program's names live in pythonrs's `__main__` (module slot 0). A module
-/// `__getattr__` (PEP 562) answers a name CPython looks up there from the
-/// program's namespace — `pickle` finding `__main__.P` or `__main__.f` by
-/// module path, `getattr(sys.modules['__main__'], 'X')` in CPython code. It
-/// resolves against the host of the calling thread, the one whose program
-/// handed the object over.
+/// the program's names live in pythonrs's `__main__` (module slot 0). The
+/// module's class is switched to one that answers from the program's namespace:
+/// a name looked up there (`pickle` finding `__main__.P` by module path),
+/// `dir()` (`unittest.main()` collecting test cases) and `__dict__`
+/// (`doctest.testmod()`, whose examples run in a copy of it). It resolves
+/// against the host of the calling thread, the one whose program handed the
+/// object over.
 fn install_main_module_hook() {
-    Python::attach(|py| {
-        let Ok(main) = py.import("__main__") else {
-            return;
-        };
-        if let Ok(f) = wrap_pyfunction!(main_getattr, py) {
-            let _ = main.setattr("__getattr__", f);
-        }
+    // Best effort, as the other start-up hooks are.
+    let _ = Python::attach(|py| -> PyResult<()> {
+        let code = cr#"
+import sys, types
+
+own = types.ModuleType.__dict__["__dict__"].__get__
+
+class module(types.ModuleType):
+    def __getattr__(self, name):
+        return getattr_(own(self)["_pyrs_slot"], name)
+
+    def __dir__(self):
+        return sorted({*own(self), *names(own(self)["_pyrs_slot"])} - {"_pyrs_slot"})
+
+    @property
+    def __doc__(self):
+        return getattr_(own(self)["_pyrs_slot"], "__doc__")
+
+    def __setattr__(self, name, value):
+        setattr_(own(self)["_pyrs_slot"], name, value)
+
+    @property
+    def __dict__(self):
+        ns = namespace(own(self))
+        ns.slot = ns.pop("_pyrs_slot")
+        for name in names(ns.slot):
+            try:
+                dict.__setitem__(ns, name, getattr_(ns.slot, name))
+            except TypeError:
+                # A value with no CPython form.
+                pass
+        return ns
+
+class namespace(dict):
+    # The names as they were when it was read; a store goes to the module too
+    # (`sys.modules[cls.__module__].__dict__.update(...)`).
+    def __setitem__(self, name, value):
+        dict.__setitem__(self, name, value)
+        if hasattr(self, "slot"):
+            setattr_(self.slot, name, value)
+
+    def update(self, *args, **kwargs):
+        for name, value in dict(*args, **kwargs).items():
+            self[name] = value
+
+    def setdefault(self, name, default=None):
+        if name not in self:
+            self[name] = default
+        return self[name]
+
+    def copy(self):
+        return dict(self)
+
+module.__module__ = "builtins"
+
+def install():
+    main = sys.modules["__main__"]
+    own(main)["_pyrs_slot"] = 0
+    main.__class__ = module
+
+def uninstall():
+    main = sys.modules["__main__"]
+    types.ModuleType.__setattr__(main, "__class__", types.ModuleType)
+    own(main).pop("_pyrs_slot", None)
+
+def view(name, slot):
+    m = types.ModuleType(name)
+    own(m)["_pyrs_slot"] = slot
+    m.__class__ = module
+    return m
+"#;
+        let helper = PyModule::from_code(py, code, c"<pythonrs-main>", c"_pythonrs_main")?;
+        helper.setattr("getattr_", wrap_pyfunction!(module_getattr, py)?)?;
+        helper.setattr("setattr_", wrap_pyfunction!(module_setattr, py)?)?;
+        helper.setattr("names", wrap_pyfunction!(module_names, py)?)?;
+        helper.call_method0("install")?;
+        let _ = MODULE_VIEWS.set(helper.unbind());
+        Ok(())
     });
 }
 
+/// The helper module of [`install_main_module_hook`]: `view(name, slot)` makes
+/// the same kind of module for any pythonrs module.
+static MODULE_VIEWS: OnceLock<Py<PyModule>> = OnceLock::new();
+
+/// The CPython module pythonrs module `name` crosses as: `__main__`, the module
+/// of that name for a stdlib one pythonrs implements natively, and a view of
+/// the namespace in `slot` for one the program imported from its own files.
+fn module_to_py<'py>(
+    host: &PyHost,
+    py: Python<'py>,
+    name: &str,
+    slot: usize,
+) -> Result<Bound<'py, PyAny>, String> {
+    let module = if slot == 0 || host.module_global(slot, "__file__").is_none() {
+        let name = if slot == 0 { "__main__" } else { name };
+        py.import(name).map(|m| m.into_any())
+    } else {
+        MODULE_VIEWS
+            .get()
+            .ok_or_else(|| bridge_unavailable(name))?
+            .bind(py)
+            .call_method1("view", (name, slot))
+    };
+    module.map_err(|e| e.to_string())
+}
+
+/// The pythonrs module a [`module_to_py`] view stands for.
+fn module_from_view(host: &mut PyHost, obj: &Bound<PyAny>) -> Option<Value> {
+    let module = obj.cast::<PyModule>().ok()?;
+    let slot: usize = module.dict().get_item("_pyrs_slot").ok()??.extract().ok()?;
+    let name = module.name().ok()?.to_string();
+    Some(host.alloc(PyObj::Module { name, slot }))
+}
+
+/// Bind `name` in pythonrs module slot `slot`.
 #[pyfunction]
-fn main_getattr(py: Python, name: String) -> PyResult<Py<PyAny>> {
-    match crate::host::try_with_host(|h| h.module_global(0, &name)).flatten() {
+fn module_setattr(py: Python, slot: usize, name: String, value: Bound<PyAny>) -> PyResult<()> {
+    with_host(|h| {
+        let v = py_to_value(h, py, &value)?;
+        h.module_ns_mut(slot).insert(name, v);
+        Ok(())
+    })
+    .map_err(rs_err)
+}
+
+/// The names bound in pythonrs module slot `slot`.
+#[pyfunction]
+fn module_names(slot: usize) -> Vec<String> {
+    crate::host::try_with_host(|h| h.module_global_names(slot)).unwrap_or_default()
+}
+
+#[pyfunction]
+fn module_getattr(py: Python, slot: usize, name: String) -> PyResult<Py<PyAny>> {
+    if slot == 0 && matches!(name.as_str(), "__loader__" | "__builtins__") {
+        crate::host::ensure_main_dunders();
+    }
+    match crate::host::try_with_host(|h| h.module_global(slot, &name)).flatten() {
         Some(v) => with_host(|h| value_to_py(h, py, &v))
             .map(|b| b.unbind())
-            .map_err(rs_err),
-        None => Err(pyo3::exceptions::PyAttributeError::new_err(format!(
-            "module '__main__' has no attribute '{name}'"
-        ))),
+            .map_err(rs_err_typed),
+        None => {
+            let module = crate::host::try_with_host(|h| {
+                h.module_global(slot, "__name__").and_then(|n| h.as_str(&n))
+            })
+            .flatten()
+            .unwrap_or_else(|| "__main__".into());
+            Err(pyo3::exceptions::PyAttributeError::new_err(format!(
+                "module '{module}' has no attribute '{name}'"
+            )))
+        }
     }
 }
 
@@ -713,6 +847,10 @@ pub fn run_module(modname: &str, args: &[String]) -> i32 {
         if let Err(e) = sys.setattr("argv", argv) {
             eprintln!("python: {e}");
             return 1;
+        }
+        // The module that runs as `__main__` is CPython's from here on.
+        if let Some(helper) = MODULE_VIEWS.get() {
+            let _ = helper.bind(py).call_method0("uninstall");
         }
         let runpy = match py.import("runpy") {
             Ok(m) => m,
@@ -1183,6 +1321,8 @@ pub fn import(name: &str) -> Result<u32, String> {
     apply_pending_argv();
     Python::attach(|py| match py.import(name) {
         Ok(module) => {
+            install_logging_hook(py);
+            install_inspect_hook(py);
             let id = store(module.into_any().unbind());
             if let Ok(mut m) = module_handles().lock() {
                 m.insert(name.to_string(), id);
@@ -1190,6 +1330,30 @@ pub fn import(name: &str) -> Result<u32, String> {
             Ok(id)
         }
         Err(e) => Err(e.to_string()),
+    })
+}
+
+/// The names `from m import *` binds from the CPython module at `id`: its
+/// `__all__`, else every name in its namespace without a leading underscore
+/// (`import_all_from`).
+pub fn star_names(id: u32) -> Result<Vec<String>, String> {
+    Python::attach(|py| {
+        let module = fetch(py, id)?;
+        let (names, listed) = match module.getattr("__all__") {
+            Ok(all) => (all, true),
+            Err(_) => (
+                module.getattr("__dict__").map_err(|e| e.to_string())?,
+                false,
+            ),
+        };
+        names
+            .try_iter()
+            .and_then(|it| {
+                it.map(|n| n?.extract::<String>())
+                    .filter(|n| listed || !matches!(n, Ok(n) if n.starts_with('_')))
+                    .collect()
+            })
+            .map_err(|e| pyerr_to_error(py, &e))
     })
 }
 
@@ -1312,23 +1476,28 @@ pub fn foreign_hash(id: u32) -> Result<i64, String> {
     })
 }
 
-/// Create a class with foreign (CPython) bases via CPython's own class machinery
-/// (`class C(enum.Enum): A = 1` → `EnumType`). `types.new_class` computes the
-/// metaclass, fires `__prepare__`, and the body populates the prepared namespace
-/// one key at a time — so a metaclass namespace like Enum's `_EnumDict` records
-/// each member through `__setitem__`. Returns a `Foreign` handle to the class.
-pub fn build_foreign_class(
+/// What `types.prepare_class` settled for a class with foreign (CPython) bases,
+/// before its body runs.
+pub struct PreparedClass {
+    /// `(resolved bases, bases, metaclass, namespace, keywords)`.
+    parts: Py<PyAny>,
+    /// The namespace, when the metaclass prepared one of its own (Enum's
+    /// `_EnumDict`), which the body then stores through name by name. `None` for
+    /// a plain `dict`, filled when the body is done.
+    pub namespace: Option<Value>,
+}
+
+/// The first half of creating a class with foreign bases: resolve the bases,
+/// compute the metaclass and call its `__prepare__`.
+pub fn prepare_foreign_class(
     name: &str,
     bases: &[Value],
-    members: &[(String, Value)],
     kwds: &[(String, Value)],
-) -> Result<Value, String> {
+) -> Result<PreparedClass, String> {
     if !init() {
         return Err(bridge_unavailable(name));
     }
     Python::attach(|py| {
-        // Marshal bases + members under a short host borrow; the metaclass call
-        // runs with none held (a method body may re-enter fusevm).
         let kwds_dict = PyDict::new(py);
         with_host(|h| -> Result<(), String> {
             for (k, v) in kwds {
@@ -1339,52 +1508,108 @@ pub fn build_foreign_class(
             }
             Ok(())
         })?;
-        let (bases_tuple, members_dict): (Bound<PyAny>, Bound<PyAny>) =
-            with_host(|h| -> Result<_, String> {
-                let base_objs: Vec<Bound<PyAny>> = bases
-                    .iter()
-                    .map(|b| value_to_py(h, py, b))
-                    .collect::<Result<_, _>>()?;
-                let bases_tuple = PyTuple::new(py, &base_objs).map_err(|e| e.to_string())?;
-                let members_dict = PyDict::new(py);
-                for (k, v) in members {
-                    let pv = value_to_py(h, py, v)?;
-                    members_dict
-                        .set_item(k.as_str(), pv)
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok((bases_tuple.into_any(), members_dict.into_any()))
-            })?;
-        let helper = make_class_helper(py)?;
-        let cls = helper
-            .call1((name, bases_tuple, members_dict, kwds_dict))
-            .map_err(|e| e.to_string())?;
+        let bases_tuple = with_host(|h| -> Result<_, String> {
+            let base_objs: Vec<Bound<PyAny>> = bases
+                .iter()
+                .map(|b| value_to_py(h, py, b))
+                .collect::<Result<_, _>>()?;
+            PyTuple::new(py, &base_objs).map_err(|e| e.to_string())
+        })?;
+        let parts = class_helper(py, "prepare")?
+            .call1((name, bases_tuple, kwds_dict))
+            .map_err(|e| pyerr_to_error(py, &e))?;
+        let ns = parts.get_item(3).map_err(|e| e.to_string())?;
+        let namespace = (!ns.is_exact_instance_of::<PyDict>()).then(|| {
+            let id = store(ns.unbind());
+            with_host(|h| h.alloc(PyObj::Foreign(id)))
+        });
+        Ok(PreparedClass {
+            parts: parts.unbind(),
+            namespace,
+        })
+    })
+}
+
+/// Create the class `prepared` for from its body's `members`, through its
+/// metaclass (`class C(enum.Enum): A = 1` → `EnumType`), as `types.new_class`
+/// does. Returns a `Foreign` handle to the class.
+pub fn build_foreign_class(
+    name: &str,
+    prepared: PreparedClass,
+    members: &[(String, Value)],
+) -> Result<Value, String> {
+    Python::attach(|py| {
+        // Marshal the members under a short host borrow; the metaclass call
+        // runs with none held (a method body may re-enter fusevm).
+        let members_dict = PyDict::new(py);
+        with_host(|h| -> Result<(), String> {
+            for (k, v) in members {
+                let pv = value_to_py(h, py, v)?;
+                members_dict
+                    .set_item(k.as_str(), pv)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })?;
+        let cls = class_helper(py, "create")?
+            .call1((name, prepared.parts, members_dict))
+            .map_err(|e| pyerr_to_error(py, &e))?;
         let id = store(cls.unbind());
         Ok(with_host(|h| h.alloc(PyObj::Foreign(id))))
     })
 }
 
-/// The cached `_make(name, bases, members)` helper (built via `types.new_class`),
-/// which populates the metaclass-prepared namespace one key at a time so
-/// `_EnumDict.__setitem__` — and any other metaclass namespace — sees each key.
-fn make_class_helper(py: Python) -> Result<Bound<PyAny>, String> {
-    static MAKE_CLASS: OnceLock<Py<PyAny>> = OnceLock::new();
-    if let Some(f) = MAKE_CLASS.get() {
-        return Ok(f.bind(py).clone());
-    }
-    let code = cr#"
+/// Store `val` under `name` in the metaclass namespace at ffi handle `id`, and
+/// return the value the namespace holds for it afterwards.
+pub fn store_in_namespace(id: u32, name: &str, val: &Value) -> Result<Value, String> {
+    Python::attach(|py| {
+        let ns = fetch(py, id)?;
+        let pval = with_host(|h| value_to_py(h, py, val))?;
+        ns.set_item(name, &pval)
+            .map_err(|e| pyerr_to_error(py, &e))?;
+        match ns.get_item(name) {
+            Ok(held) if !held.is(&pval) => with_host(|h| py_to_value(h, py, &held)),
+            // Kept as it was, or kept by the namespace to itself.
+            _ => Ok(val.clone()),
+        }
+    })
+}
+
+/// The class creation helper `name`: `types.new_class` in two halves, so that
+/// the body runs between them. `create` adds what the body did not store through
+/// a prepared namespace itself, and refreshes the containers it went on to fill
+/// after storing them, which crossed as copies.
+fn class_helper<'py>(py: Python<'py>, name: &str) -> Result<Bound<'py, PyAny>, String> {
+    static MODULE: OnceLock<Py<PyModule>> = OnceLock::new();
+    let module = match MODULE.get() {
+        Some(m) => m.bind(py).clone(),
+        None => {
+            let code = cr#"
 import types
-def _make(name, bases, members, kwds):
-    def body(ns):
-        for k in members:
-            ns[k] = members[k]
-    return types.new_class(name, tuple(bases), kwds, body)
+
+def prepare(name, bases, kwds):
+    resolved = types.resolve_bases(bases)
+    meta, ns, kwds = types.prepare_class(name, resolved, kwds)
+    return resolved, bases, meta, ns, kwds
+
+def create(name, prepared, members):
+    resolved, bases, meta, ns, kwds = prepared
+    for k, v in members.items():
+        if k not in ns:
+            ns[k] = v
+        elif type(v) in (list, dict, set, bytearray) and isinstance(ns, dict):
+            dict.__setitem__(ns, k, v)
+    if resolved is not bases:
+        ns['__orig_bases__'] = bases
+    return meta(name, resolved, ns, **kwds)
 "#;
-    let module = PyModule::from_code(py, code, c"_pyrs_class.py", c"_pyrs_class")
-        .map_err(|e| e.to_string())?;
-    let f = module.getattr("_make").map_err(|e| e.to_string())?;
-    let _ = MAKE_CLASS.set(f.clone().unbind());
-    Ok(f)
+            let m = PyModule::from_code(py, code, c"_pyrs_class.py", c"_pyrs_class")
+                .map_err(|e| e.to_string())?;
+            let _ = MODULE.set(m.clone().unbind());
+            m
+        }
+    };
+    module.getattr(name).map_err(|e| e.to_string())
 }
 
 // ── exceptions across the bridge ─────────────────────────────────────────────
@@ -1434,7 +1659,7 @@ fn exc_to_py<'py>(
         // ones CPython recorded, so the traceback reads outermost-first.
         if host.exc_propagating_frames(v) {
             let spec = host.exc_traceback_frames(v);
-            let tail = exc.getattr("__traceback__").map_err(|e| e.to_string())?;
+            let tail = own_traceback(&exc).map_err(|e| e.to_string())?;
             set_traceback(py, &exc, spec, Some(tail));
         } else if !host.exc_bridge.borrow().foreign.contains(id) {
             sync_notes(host, py, v, &exc)?;
@@ -1445,6 +1670,7 @@ fn exc_to_py<'py>(
             if let Some(spec) = host.exc_caught_frames(v) {
                 set_traceback(py, &exc, spec, None);
             }
+            sync_links(host, py, v, &exc)?;
         }
         return Ok(Some(exc));
     }
@@ -1505,7 +1731,39 @@ fn exc_to_py<'py>(
     // `traceback.TracebackException`, `logging.exception` and `unittest`'s
     // failure report see where it was raised.
     set_traceback(py, &exc, host.exc_traceback_frames(v), None);
+    sync_links(host, py, v, &exc)?;
     Ok(Some(exc))
+}
+
+/// Give the CPython side of pythonrs exception `v` its `__cause__`,
+/// `__context__` and `__suppress_context__`. A linked exception already set is
+/// left alone, which also ends the walk of a chain that crossed before.
+fn sync_links(host: &PyHost, py: Python, v: &Value, exc: &Bound<PyAny>) -> Result<(), String> {
+    let (cause, context) = host.exc_link(v);
+    for (name, link) in [("__context__", context), ("__cause__", cause)] {
+        if matches!(link, Value::Undef) {
+            continue;
+        }
+        if !exc.getattr(name).is_ok_and(|held| held.is_none()) {
+            continue;
+        }
+        let paired = match &link {
+            Value::Obj(id) => host.exc_bridge.borrow().to_py.get(id).copied(),
+            _ => None,
+        };
+        let link = match paired {
+            Some(handle) => Some(fetch(py, handle)?),
+            None => exc_to_py(host, py, &link)?,
+        };
+        if let Some(link) = link {
+            exc.setattr(name, link).map_err(|e| e.to_string())?;
+        }
+    }
+    if matches!(v, Value::Obj(id) if host.suppress_context.contains(id)) {
+        exc.setattr("__suppress_context__", true)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Hand the notes `add_note` put on pythonrs exception `v` to its CPython side.
@@ -1543,6 +1801,86 @@ fn set_traceback(
             f.call1((exc.clone(), spec.frames, tail))
                 .map_err(|e| e.to_string())
         });
+}
+
+/// For the duration of a CPython call, gives an exception CPython raised and
+/// pythonrs code caught its whole traceback: the pythonrs frames it unwound
+/// through, then CPython's own (`__exit__(type, value, tb)` throwing `value`
+/// into a generator, `logging.exception`). Between calls the CPython object
+/// keeps only its own part, which pythonrs reads as such.
+struct WholeTraces<'py>(Vec<WholeTrace<'py>>);
+
+struct WholeTrace<'py> {
+    exc: Bound<'py, PyAny>,
+    own: Bound<'py, PyAny>,
+    whole: Bound<'py, PyAny>,
+}
+
+thread_local! {
+    /// `(exception address, its own traceback)` for each [`WholeTrace`] given
+    /// out on this thread, for pythonrs code running underneath the call.
+    static OWN_TRACES: std::cell::RefCell<Vec<(usize, Py<PyAny>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The CPython part of the traceback of `exc`, an exception CPython raised.
+fn own_traceback<'py>(exc: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let addr = exc.as_ptr() as usize;
+    let given = OWN_TRACES.with(|t| {
+        let t = t.borrow();
+        t.iter()
+            .rfind(|(a, _)| *a == addr)
+            .map(|(_, own)| own.clone_ref(exc.py()))
+    });
+    match given {
+        Some(own) => Ok(own.into_bound(exc.py())),
+        None => exc.getattr("__traceback__"),
+    }
+}
+
+impl<'py> WholeTraces<'py> {
+    fn enter<'v>(
+        py: Python<'py>,
+        host: &PyHost,
+        excs: impl Iterator<Item = &'v Value>,
+    ) -> WholeTraces<'py> {
+        let mut given: Vec<WholeTrace> = Vec::new();
+        for v in excs.flat_map(|v| host.exc_chain(v)) {
+            let v = &v;
+            let Some(exc) = host
+                .cpython_raised_handle(v)
+                .and_then(|handle| fetch(py, handle).ok())
+            else {
+                continue;
+            };
+            let spec = host.exc_caught_frames(v).filter(|s| s.tail.is_none());
+            let (Some(spec), Ok(own)) = (spec, own_traceback(&exc)) else {
+                continue;
+            };
+            if given.iter().any(|t| t.exc.is(&exc)) {
+                continue;
+            }
+            set_traceback(py, &exc, spec, Some(own.clone()));
+            if let Ok(whole) = exc.getattr("__traceback__") {
+                let addr = exc.as_ptr() as usize;
+                OWN_TRACES.with(|t| t.borrow_mut().push((addr, own.clone().unbind())));
+                given.push(WholeTrace { exc, own, whole });
+            }
+        }
+        WholeTraces(given)
+    }
+
+    /// The call is over. An exception it raised again keeps the trace it has
+    /// gathered on its way out.
+    fn leave(self, raised: bool) {
+        for t in self.0 {
+            OWN_TRACES.with(|own| own.borrow_mut().pop());
+            let now = t.exc.getattr("__traceback__");
+            if !raised || now.is_ok_and(|now| now.is(&t.whole)) {
+                let _ = t.exc.setattr("__traceback__", t.own);
+            }
+        }
+    }
 }
 
 fn is_exception_type(py: Python, t: &Bound<PyAny>) -> bool {
@@ -1882,7 +2220,38 @@ fn mirror_helper(py: Python) -> Result<Bound<PyAny>, String> {
     let code = cr#"
 import types
 
+class ClassSignature:
+    # What `inspect.signature` asks a class first. Without it the metaclass's
+    # `__call__` would answer for every mirror.
+    def __get__(self, cls, meta=None):
+        if cls is None:
+            return self
+        return class_signature(cls)
+
+def class_signature(cls):
+    # The class part of `inspect._signature_from_callable`.
+    import inspect
+    for base in cls.__mro__[:-1]:
+        for name in ('__new__', '__init__'):
+            method = base.__dict__.get(name)
+            if method is None or method is _mirror_new:
+                continue
+            if isinstance(method, staticmethod):
+                method = method.__func__
+            if isinstance(base, PyrsMirror) or isinstance(method, types.FunctionType):
+                sig = inspect.signature(method)
+                params = list(sig.parameters.values())
+                if params and params[0].kind is not inspect.Parameter.VAR_POSITIONAL:
+                    params = params[1:]
+                return sig.replace(parameters=params)
+    for base in cls.__mro__[:-1]:
+        if not isinstance(base, PyrsMirror):
+            return inspect.signature(base)
+    return inspect.signature(object)
+
 class PyrsMirror(type):
+    __signature__ = ClassSignature()
+
     def __call__(cls, /, *args, **kwargs):
         native = _native_class(cls)
         if native is None:
@@ -2519,364 +2888,397 @@ fn value_to_py_node<'py>(
         Value::Int(n) => conv(n.into_bound_py_any(py)),
         Value::Float(f) => conv(float_to_py(py, *f)),
         Value::Str(s) => conv(s.as_str().into_bound_py_any(py)),
-        Value::Obj(_) => match host.get(v) {
-            Some(PyObj::Str(s)) => conv(s.as_str().into_bound_py_any(py)),
-            Some(PyObj::Bytes(b)) => Ok(PyBytes::new(py, b).into_any()),
-            // A `bytearray` is mutable, so it crosses as a CPython `bytearray`
-            // (not immutable `bytes`) — an in-place stdlib mutator such as
-            // `struct.pack_into` writes into it, and the write-back after the call
-            // reflects that back into the pythonrs object.
-            Some(PyObj::Bytearray(b)) => Ok(PyByteArray::new(py, b).into_any()),
-            Some(PyObj::BigInt(b)) => {
-                // pyo3 has no num-bigint bridge enabled; round-trip through a
-                // HEX string. Decimal would be bounded by the embedded
-                // interpreter's `sys.get_int_max_str_digits()`, so any int past
-                // 4300 digits failed to cross; a power-of-two base is exempt.
-                let int_ctor = py
-                    .import("builtins")
-                    .and_then(|m| m.getattr("int"))
-                    .map_err(|e| e.to_string())?;
-                int_ctor
-                    .call1((b.to_str_radix(16), 16))
-                    .map_err(|e| e.to_string())
-            }
-            Some(PyObj::List(items)) => {
-                let list = PyList::empty(py);
-                remember_to_py(v, list.as_any());
-                for item in items {
-                    list.append(value_to_py(host, py, item)?)
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(list.into_any())
-            }
-            Some(PyObj::Tuple(items)) => {
-                let elems = marshal_seq(host, py, items)?;
-                Ok(PyTuple::new(py, elems)
-                    .map_err(|e| e.to_string())?
-                    .into_any())
-            }
-            Some(PyObj::Set(s)) => {
-                let elems = marshal_seq(host, py, &s.values().cloned().collect::<Vec<_>>())?;
-                Ok(PySet::new(py, &elems)
-                    .map_err(|e| e.to_string())?
-                    .into_any())
-            }
-            Some(PyObj::Frozenset(s)) => {
-                let elems = marshal_seq(host, py, &s.values().cloned().collect::<Vec<_>>())?;
-                Ok(PyFrozenSet::new(py, &elems)
-                    .map_err(|e| e.to_string())?
-                    .into_any())
-            }
-            Some(PyObj::Range { start, stop, step }) => {
-                let range = py
-                    .import("builtins")
-                    .and_then(|m| m.getattr("range"))
-                    .map_err(|e| e.to_string())?;
-                range
-                    .call1((*start, *stop, *step))
-                    .map_err(|e| e.to_string())
-            }
-            Some(PyObj::Complex(re, im)) => {
-                let cplx = py
-                    .import("builtins")
-                    .and_then(|m| m.getattr("complex"))
-                    .map_err(|e| e.to_string())?;
-                let (re, im) = (
-                    crate::host::export_float(*re),
-                    crate::host::export_float(*im),
-                );
-                cplx.call1((re, im)).map_err(|e| e.to_string())
-            }
-            Some(PyObj::Deque { items, maxlen }) => {
-                let elems = marshal_seq(host, py, &items.iter().cloned().collect::<Vec<_>>())?;
-                let pylist = PyList::new(py, elems).map_err(|e| e.to_string())?;
-                let deque = py
-                    .import("collections")
-                    .and_then(|m| m.getattr("deque"))
-                    .map_err(|e| e.to_string())?;
-                match maxlen {
-                    Some(n) => deque.call1((pylist, *n)),
-                    None => deque.call1((pylist,)),
-                }
-                .map_err(|e| e.to_string())
-            }
-            Some(PyObj::Dict(d)) => {
-                let dict = PyDict::new(py);
-                remember_to_py(v, dict.as_any());
-                for (k, val) in d.values() {
-                    let pk = value_to_py(host, py, k)?;
-                    let pv = value_to_py(host, py, val)?;
-                    dict.set_item(pk, pv).map_err(|e| e.to_string())?;
-                }
-                Ok(dict.into_any())
-            }
-            Some(PyObj::Ellipsis) => Ok(py.Ellipsis().into_bound(py)),
-            Some(PyObj::Foreign(id)) => fetch(py, *id),
-            // `type(f)`, `type(obj.m)`, `type(None)`: the CPython type of the same
-            // name, the object `types.FunctionType` / `MethodType` / `NoneType` are.
-            Some(PyObj::Builtin(name)) if types_module_type(name).is_some() => {
-                cpython_types_type(py, name)
-            }
-            // A pythonrs lazy iterator (generator / zip / map / filter /
-            // enumerate / composite iterator) passed into a CPython call
-            // (`itertools.takewhile(pred, gen())`, `"".join(gen())`, …) is wrapped
-            // as a CPython iterator whose `__next__` drives fusevm one step at a
-            // time — so an infinite generator is never materialized.
-            Some(
-                PyObj::Generator { .. }
-                | PyObj::Iter(_)
-                | PyObj::Zip { .. }
-                | PyObj::MapObj { .. }
-                | PyObj::FilterObj { .. }
-                | PyObj::EnumerateObj { .. }
-                | PyObj::CallIter { .. }
-                | PyObj::SeqIter { .. },
-            ) => {
-                let it = PyrsIterator { target: v.clone() };
-                match host.gen_kind(v) {
-                    Some(crate::host::GenKind::Coroutine) => {
-                        Py::new(py, (PyrsCoroutine, it)).map(|p| p.into_any())
-                    }
-                    Some(crate::host::GenKind::AsyncGen) => {
-                        Py::new(py, (PyrsAsyncGen, it)).map(|p| p.into_any())
-                    }
-                    _ => Py::new(py, it).map(|p| p.into_any()),
-                }
-                .map(|p| p.into_bound(py))
-                .map_err(|e| e.to_string())
-            }
-            // A bare builtin type/function (`int`, `str`, `len`, `sorted`, …)
-            // crosses as the REAL CPython object when one exists: so `Optional
-            // [int]` holds CPython's `int` (its repr needs no callback into a
-            // borrowed host), and `reduce(min, …)` calls the real function. Only a
-            // pythonrs-only or method-qualified builtin (`dict.fromkeys`) falls
-            // through to the callback proxy below.
-            Some(PyObj::Builtin(name))
-                if !name.contains('.')
-                    && py
+        Value::Obj(_) => {
+            match host.get(v) {
+                Some(PyObj::Str(s)) => conv(s.as_str().into_bound_py_any(py)),
+                Some(PyObj::Bytes(b)) => Ok(PyBytes::new(py, b).into_any()),
+                // A `bytearray` is mutable, so it crosses as a CPython `bytearray`
+                // (not immutable `bytes`) — an in-place stdlib mutator such as
+                // `struct.pack_into` writes into it, and the write-back after the call
+                // reflects that back into the pythonrs object.
+                Some(PyObj::Bytearray(b)) => Ok(PyByteArray::new(py, b).into_any()),
+                Some(PyObj::BigInt(b)) => {
+                    // pyo3 has no num-bigint bridge enabled; round-trip through a
+                    // HEX string. Decimal would be bounded by the embedded
+                    // interpreter's `sys.get_int_max_str_digits()`, so any int past
+                    // 4300 digits failed to cross; a power-of-two base is exempt.
+                    let int_ctor = py
                         .import("builtins")
-                        .and_then(|m| m.getattr(name.as_str()))
-                        .is_ok() =>
-            {
-                py.import("builtins")
-                    .and_then(|m| m.getattr(name.as_str()))
-                    .map_err(|e| e.to_string())
-            }
-            // A pythonrs callable (lambda / def / builtin / bound method / partial
-            // / lru_cache) passed as a callback (`functools.reduce(f, …)`,
-            // `sorted(key=f)`, …) is wrapped so CPython can call back into fusevm.
-            Some(
-                PyObj::Func(_)
-                | PyObj::Builtin(_)
-                | PyObj::BoundMethod { .. }
-                | PyObj::Partial { .. }
-                | PyObj::LruCache { .. }
-                | PyObj::StaticMethod(_)
-                | PyObj::ClassMethod(_),
-            ) => callable_proxy(host, py, v),
-            // A native pythonrs class passed into a CPython call (`@dataclass`,
-            // `dataclasses.fields(Cls)`): build a CPython mirror over `object`
-            // with the class namespace — methods cross as `PyrsCallable`
-            // descriptors (they bind `self`), `__annotations__`/class-vars by
-            // value — so the decorator can read the fields and add methods.
-            // An exception class crosses as the mirror its instances cross as,
-            // so `except E` and `isinstance(e, E)` hold on the CPython side and
-            // `pickle` finds the class it reduced an instance to.
-            Some(PyObj::Class(cname)) if host.class_is_exception(cname) => {
-                exception_mirror(host, py, cname)
-            }
-            Some(PyObj::Class(cname)) => class_mirror(host, py, cname),
-            // An exception passed into a CPython call — the value handed to a
-            // foreign context manager's `__exit__`, a `gen.throw` argument, an
-            // error leaving a callback: the CPython object it is paired with.
-            Some(PyObj::Exception { .. }) => {
-                exc_to_py(host, py, v)?.ok_or_else(|| "ffi: exception did not cross".to_string())
-            }
-            // A pythonrs `open()` handle passed into a CPython call
-            // (`json.dump(cfg, f)`, `csv.writer(f)`, `csv.DictReader(f)`) is
-            // wrapped as a file-like object whose read/write/iteration route
-            // back to the native handle — so the stdlib writes the real file.
-            Some(PyObj::File { .. }) => {
-                let proxy = PyrsFile { target: v.clone() };
-                Py::new(py, proxy)
-                    .map(|p| p.into_any().into_bound(py))
-                    .map_err(|e| e.to_string())
-            }
-            // A pythonrs instance passed into a CPython call (`operator.attrgetter
-            // ("x")(pt)`, `sorted(objs, key=itemgetter(0))`, `json.dumps(obj,
-            // default=...)`) is wrapped so CPython's attribute/item access,
-            // comparison, hashing, and repr route back to the fusevm object.
-            //
-            // A class that defines `__index__` crosses as the subclass that fills
-            // CPython's `nb_index` slot, so `operator.index(obj)`, `range(obj)`
-            // and `lst[obj]` on the CPython side accept it. Only such a class:
-            // CPython probes that slot (`PyIndex_Check`) to CHOOSE a path —
-            // `bytes(x)` takes a length from an index-able `x` — so every other
-            // instance must keep answering "no slot".
-            //
-            // The proxy is the same object every time the instance crosses,
-            // as the instance is one object: `pickle` reaches an object again
-            // through its own state (`a.me = a`) and recognises it by identity.
-            // A weak reference crosses as an instance proxy: CPython code keys a
-            // dict by it (`WeakKeyDictionary.data`, a dict on a CPython-built
-            // instance), and the proxy hashes and compares as the reference does.
-            Some(PyObj::WeakRef { .. }) => {
-                let Value::Obj(id) = v else { unreachable!() };
-                let key = (host.generation, *id);
-                if let Some(p) =
-                    with_identity(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
-                {
-                    return Ok(p.into_bound(py));
+                        .and_then(|m| m.getattr("int"))
+                        .map_err(|e| e.to_string())?;
+                    int_ctor
+                        .call1((b.to_str_radix(16), 16))
+                        .map_err(|e| e.to_string())
                 }
-                let proxy = Py::new(py, PyrsInstance { target: v.clone() })
-                    .map(|p| p.into_any())
-                    .map_err(|e| e.to_string())?;
-                with_identity(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
-                Ok(proxy.into_bound(py))
-            }
-            Some(PyObj::Instance(i)) => {
-                if let Some(exc) = exc_to_py(host, py, v)? {
-                    return Ok(exc);
-                }
-                let Value::Obj(id) = v else {
-                    return Err(crate::host::type_error(
-                        "unsupported value for CPython call",
-                    ));
-                };
-                let key = (host.generation, *id);
-                if let Some(p) =
-                    with_identity(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
-                {
-                    return Ok(p.into_bound(py));
-                }
-                let proxy = PyrsInstance { target: v.clone() };
-                let proxy = if crate::builtins::instance_has(host, i, "__index__") {
-                    Py::new(py, (PyrsIndexInstance, proxy)).map(|p| p.into_any())
-                } else {
-                    Py::new(py, proxy).map(|p| p.into_any())
-                }
-                .map_err(|e| e.to_string())?;
-                with_identity(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
-                Ok(proxy.into_bound(py))
-            }
-            // `foreign[1:]` — a mutable container held behind a handle (see
-            // `get_attr`) is sliced through CPython's own `__getitem__`, so the
-            // slice object has to cross. Each bound is `None` or an int.
-            Some(PyObj::Slice { lo, hi, step }) => {
-                // Built through the `slice` builtin rather than `PySlice::new`,
-                // because an omitted bound must cross as `None`: `xs[1:]` is
-                // `slice(1, None)`, and a sentinel integer would be wrong the
-                // moment the step is negative.
-                let (lo, hi, step) = (lo.clone(), hi.clone(), step.clone());
-                let bound = |b: &Value| match b {
-                    Value::Undef => Ok(py.None().into_bound(py)),
-                    other => value_to_py(host, py, other),
-                };
-                let a = bound(&lo)?;
-                let b = bound(&hi)?;
-                let c = bound(&step)?;
-                py.import("builtins")
-                    .and_then(|m| m.getattr("slice"))
-                    .and_then(|f| f.call1((a, b, c)))
-                    .map_err(|e| e.to_string())
-            }
-            // A native `list[int]` / `tuple[int, bool]` handed to the CPython
-            // `typing` module (`Optional[tuple[int, int]]` in an annotation)
-            // crosses as a real `types.GenericAlias` over the converted origin
-            // and args, so `typing`'s `_type_check` accepts it.
-            Some(PyObj::GenericAlias { origin, args }) => {
-                let (origin, args) = (origin.clone(), args.clone());
-                let porigin = value_to_py(host, py, &origin)?;
-                let pargs = marshal_seq(host, py, &args)?;
-                let tup = PyTuple::new(py, pargs).map_err(|e| e.to_string())?;
-                py.import("types")
-                    .and_then(|m| m.getattr("GenericAlias"))
-                    .and_then(|ga| ga.call1((porigin, tup)))
-                    .map_err(|e| e.to_string())
-            }
-            // A native PEP 604 union (`int | str`) crosses as `typing.Union[...]`
-            // over the converted members — CPython's own union of the same types.
-            Some(PyObj::Union { args }) => {
-                let args = args.clone();
-                let pargs = marshal_seq(host, py, &args)?;
-                let tup = PyTuple::new(py, pargs).map_err(|e| e.to_string())?;
-                py.import("typing")
-                    .and_then(|m| m.getattr("Union"))
-                    .and_then(|u| u.get_item(tup))
-                    .map_err(|e| e.to_string())
-            }
-            // A `property` (a class-namespace member crossing in a mirror, so
-            // `@dataclass` and `inspect` see a class that has one) crosses as
-            // CPython's own `property` over its accessors, each a callback
-            // into the pythonrs function.
-            Some(PyObj::Property {
-                fget, fset, fdel, ..
-            }) => {
-                let (fget, fset, fdel) = (fget.clone(), fset.clone(), fdel.clone());
-                let pget = accessor_proxy(host, py, &fget)?;
-                let pset = accessor_proxy(host, py, &fset)?;
-                let pdel = accessor_proxy(host, py, &fdel)?;
-                py.import("builtins")
-                    .and_then(|m| m.getattr("property"))
-                    .and_then(|p| p.call1((pget, pset, pdel)))
-                    .map_err(|e| e.to_string())
-            }
-            // A native function's code object crosses as a real CPython code
-            // object with the same `co_*` surface (no bytecode of its own), so
-            // `inspect.getsourcelines`, `inspect.isgeneratorfunction` and friends
-            // read what they read off a CPython function.
-            Some(PyObj::Code { def_id }) => {
-                let p = host.code_parts(*def_id);
-                mirror_helper(py)?
-                    .getattr("make_code")
-                    .and_then(|f| {
-                        f.call1((
-                            p.name,
-                            p.qualname,
-                            p.filename,
-                            p.firstlineno,
-                            p.argcount,
-                            p.posonly,
-                            p.kwonly,
-                            p.flags,
-                            PyTuple::new(py, &p.varnames)?,
-                        ))
-                    })
-                    .map_err(|e| e.to_string())
-            }
-            // Likewise a `functools.cached_property`; the class it lands in
-            // names it through `__set_name__`.
-            Some(PyObj::CachedProperty { func, .. }) => {
-                let pfunc = accessor_proxy(host, py, &func.clone())?;
-                py.import("functools")
-                    .and_then(|m| m.getattr("cached_property"))
-                    .and_then(|p| p.call1((pfunc,)))
-                    .map_err(|e| e.to_string())
-            }
-            // A traceback (`e.__traceback__`, the third `__exit__` argument)
-            // crosses as its exception's CPython `__traceback__` — rebuilt by
-            // `exc_to_py` from the frames the exception was caught through —
-            // advanced to this node, so `traceback.format_exception(t, v, tb)`
-            // and `extract_tb(tb)` read the same frames on either side.
-            Some(PyObj::Traceback { idx, exc, .. }) => {
-                let (idx, exc) = (*idx, exc.clone());
-                let Some(pexc) = exc_to_py(host, py, &exc)? else {
-                    return Ok(py.None().into_bound(py));
-                };
-                let mut tb = pexc.getattr("__traceback__").map_err(|e| e.to_string())?;
-                for _ in 0..idx {
-                    if tb.is_none() {
-                        break;
+                Some(PyObj::List(items)) => {
+                    let list = PyList::empty(py);
+                    remember_to_py(v, list.as_any());
+                    for item in items {
+                        list.append(value_to_py(host, py, item)?)
+                            .map_err(|e| e.to_string())?;
                     }
-                    tb = tb.getattr("tb_next").map_err(|e| e.to_string())?;
+                    Ok(list.into_any())
                 }
-                Ok(tb)
+                Some(PyObj::Tuple(items)) => {
+                    let elems = marshal_seq(host, py, items)?;
+                    Ok(PyTuple::new(py, elems)
+                        .map_err(|e| e.to_string())?
+                        .into_any())
+                }
+                Some(PyObj::Set(s)) => {
+                    let elems = marshal_seq(host, py, &s.values().cloned().collect::<Vec<_>>())?;
+                    Ok(PySet::new(py, &elems)
+                        .map_err(|e| e.to_string())?
+                        .into_any())
+                }
+                Some(PyObj::Frozenset(s)) => {
+                    let elems = marshal_seq(host, py, &s.values().cloned().collect::<Vec<_>>())?;
+                    Ok(PyFrozenSet::new(py, &elems)
+                        .map_err(|e| e.to_string())?
+                        .into_any())
+                }
+                Some(PyObj::Range { start, stop, step }) => {
+                    let range = py
+                        .import("builtins")
+                        .and_then(|m| m.getattr("range"))
+                        .map_err(|e| e.to_string())?;
+                    range
+                        .call1((*start, *stop, *step))
+                        .map_err(|e| e.to_string())
+                }
+                Some(PyObj::Complex(re, im)) => {
+                    let cplx = py
+                        .import("builtins")
+                        .and_then(|m| m.getattr("complex"))
+                        .map_err(|e| e.to_string())?;
+                    let (re, im) = (
+                        crate::host::export_float(*re),
+                        crate::host::export_float(*im),
+                    );
+                    cplx.call1((re, im)).map_err(|e| e.to_string())
+                }
+                Some(PyObj::Deque { items, maxlen }) => {
+                    let elems = marshal_seq(host, py, &items.iter().cloned().collect::<Vec<_>>())?;
+                    let pylist = PyList::new(py, elems).map_err(|e| e.to_string())?;
+                    let deque = py
+                        .import("collections")
+                        .and_then(|m| m.getattr("deque"))
+                        .map_err(|e| e.to_string())?;
+                    match maxlen {
+                        Some(n) => deque.call1((pylist, *n)),
+                        None => deque.call1((pylist,)),
+                    }
+                    .map_err(|e| e.to_string())
+                }
+                Some(PyObj::Dict(d)) => {
+                    let dict = PyDict::new(py);
+                    remember_to_py(v, dict.as_any());
+                    for (k, val) in d.values() {
+                        let pk = value_to_py(host, py, k)?;
+                        let pv = value_to_py(host, py, val)?;
+                        dict.set_item(pk, pv).map_err(|e| e.to_string())?;
+                    }
+                    Ok(dict.into_any())
+                }
+                // `globals()`, `vars(module)`: a dict of the namespace as it is now,
+                // without the names whose value has no CPython form.
+                Some(PyObj::ModuleDict { slot }) => {
+                    let dict = PyDict::new(py);
+                    remember_to_py(v, dict.as_any());
+                    for (name, val) in host.module_globals_pairs(*slot) {
+                        if let Ok(pv) = value_to_py(host, py, &val) {
+                            dict.set_item(name, pv).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    Ok(dict.into_any())
+                }
+                // A frame or its code object: the attributes answer from the
+                // pythonrs one (`inspect.getframeinfo(sys._getframe())`).
+                Some(PyObj::PyFrame { .. } | PyObj::FrameCode { .. }) => {
+                    Py::new(py, PyrsInstance { target: v.clone() })
+                        .map(|p| p.into_any().into_bound(py))
+                        .map_err(|e| e.to_string())
+                }
+                Some(PyObj::Ellipsis) => Ok(py.Ellipsis().into_bound(py)),
+                Some(PyObj::Foreign(id)) => fetch(py, *id),
+                // `type(f)`, `type(obj.m)`, `type(None)`: the CPython type of the same
+                // name, the object `types.FunctionType` / `MethodType` / `NoneType` are.
+                Some(PyObj::Builtin(name)) if types_module_type(name).is_some() => {
+                    cpython_types_type(py, name)
+                }
+                // A pythonrs lazy iterator (generator / zip / map / filter /
+                // enumerate / composite iterator) passed into a CPython call
+                // (`itertools.takewhile(pred, gen())`, `"".join(gen())`, …) is wrapped
+                // as a CPython iterator whose `__next__` drives fusevm one step at a
+                // time — so an infinite generator is never materialized.
+                Some(
+                    PyObj::Generator { .. }
+                    | PyObj::Iter(_)
+                    | PyObj::Zip { .. }
+                    | PyObj::MapObj { .. }
+                    | PyObj::FilterObj { .. }
+                    | PyObj::EnumerateObj { .. }
+                    | PyObj::CallIter { .. }
+                    | PyObj::SeqIter { .. },
+                ) => {
+                    let it = PyrsIterator { target: v.clone() };
+                    match host.gen_kind(v) {
+                        Some(crate::host::GenKind::Coroutine) => {
+                            Py::new(py, (PyrsCoroutine, it)).map(|p| p.into_any())
+                        }
+                        Some(crate::host::GenKind::AsyncGen) => {
+                            Py::new(py, (PyrsAsyncGen, it)).map(|p| p.into_any())
+                        }
+                        _ => Py::new(py, it).map(|p| p.into_any()),
+                    }
+                    .map(|p| p.into_bound(py))
+                    .map_err(|e| e.to_string())
+                }
+                // A bare builtin type/function (`int`, `str`, `len`, `sorted`, …)
+                // crosses as the REAL CPython object when one exists: so `Optional
+                // [int]` holds CPython's `int` (its repr needs no callback into a
+                // borrowed host), and `reduce(min, …)` calls the real function. Only a
+                // pythonrs-only or method-qualified builtin (`dict.fromkeys`) falls
+                // through to the callback proxy below.
+                Some(PyObj::Builtin(name))
+                    if !name.contains('.')
+                        && py
+                            .import("builtins")
+                            .and_then(|m| m.getattr(name.as_str()))
+                            .is_ok() =>
+                {
+                    py.import("builtins")
+                        .and_then(|m| m.getattr(name.as_str()))
+                        .map_err(|e| e.to_string())
+                }
+                // A pythonrs callable (lambda / def / builtin / bound method / partial
+                // / lru_cache) passed as a callback (`functools.reduce(f, …)`,
+                // `sorted(key=f)`, …) is wrapped so CPython can call back into fusevm.
+                Some(
+                    PyObj::Func(_)
+                    | PyObj::Builtin(_)
+                    | PyObj::BoundMethod { .. }
+                    | PyObj::Partial { .. }
+                    | PyObj::LruCache { .. }
+                    | PyObj::StaticMethod(_)
+                    | PyObj::ClassMethod(_),
+                ) => callable_proxy(host, py, v),
+                // A native pythonrs class passed into a CPython call (`@dataclass`,
+                // `dataclasses.fields(Cls)`): build a CPython mirror over `object`
+                // with the class namespace — methods cross as `PyrsCallable`
+                // descriptors (they bind `self`), `__annotations__`/class-vars by
+                // value — so the decorator can read the fields and add methods.
+                // An exception class crosses as the mirror its instances cross as,
+                // so `except E` and `isinstance(e, E)` hold on the CPython side and
+                // `pickle` finds the class it reduced an instance to.
+                Some(PyObj::Class(cname)) if host.class_is_exception(cname) => {
+                    exception_mirror(host, py, cname)
+                }
+                Some(PyObj::Class(cname)) => class_mirror(host, py, cname),
+                // An exception passed into a CPython call — the value handed to a
+                // foreign context manager's `__exit__`, a `gen.throw` argument, an
+                // error leaving a callback: the CPython object it is paired with.
+                Some(PyObj::Exception { .. }) => exc_to_py(host, py, v)?
+                    .ok_or_else(|| "ffi: exception did not cross".to_string()),
+                // A pythonrs `open()` handle passed into a CPython call
+                // (`json.dump(cfg, f)`, `csv.writer(f)`, `csv.DictReader(f)`) is
+                // wrapped as a file-like object whose read/write/iteration route
+                // back to the native handle — so the stdlib writes the real file.
+                Some(PyObj::File { .. }) => {
+                    let proxy = PyrsFile { target: v.clone() };
+                    Py::new(py, proxy)
+                        .map(|p| p.into_any().into_bound(py))
+                        .map_err(|e| e.to_string())
+                }
+                // A pythonrs instance passed into a CPython call (`operator.attrgetter
+                // ("x")(pt)`, `sorted(objs, key=itemgetter(0))`, `json.dumps(obj,
+                // default=...)`) is wrapped so CPython's attribute/item access,
+                // comparison, hashing, and repr route back to the fusevm object.
+                //
+                // A class that defines `__index__` crosses as the subclass that fills
+                // CPython's `nb_index` slot, so `operator.index(obj)`, `range(obj)`
+                // and `lst[obj]` on the CPython side accept it. Only such a class:
+                // CPython probes that slot (`PyIndex_Check`) to CHOOSE a path —
+                // `bytes(x)` takes a length from an index-able `x` — so every other
+                // instance must keep answering "no slot".
+                //
+                // The proxy is the same object every time the instance crosses,
+                // as the instance is one object: `pickle` reaches an object again
+                // through its own state (`a.me = a`) and recognises it by identity.
+                // A weak reference crosses as an instance proxy: CPython code keys a
+                // dict by it (`WeakKeyDictionary.data`, a dict on a CPython-built
+                // instance), and the proxy hashes and compares as the reference does.
+                Some(PyObj::WeakRef { .. }) => {
+                    let Value::Obj(id) = v else { unreachable!() };
+                    let key = (host.generation, *id);
+                    if let Some(p) =
+                        with_identity(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
+                    {
+                        return Ok(p.into_bound(py));
+                    }
+                    let proxy = Py::new(py, PyrsInstance { target: v.clone() })
+                        .map(|p| p.into_any())
+                        .map_err(|e| e.to_string())?;
+                    with_identity(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
+                    Ok(proxy.into_bound(py))
+                }
+                Some(PyObj::Instance(i)) => {
+                    if let Some(exc) = exc_to_py(host, py, v)? {
+                        return Ok(exc);
+                    }
+                    let Value::Obj(id) = v else {
+                        return Err(crate::host::type_error(
+                            "unsupported value for CPython call",
+                        ));
+                    };
+                    let key = (host.generation, *id);
+                    if let Some(p) =
+                        with_identity(|m| m.borrow().instances.get(&key).map(|o| o.clone_ref(py)))
+                    {
+                        return Ok(p.into_bound(py));
+                    }
+                    let proxy = PyrsInstance { target: v.clone() };
+                    let has = |slot| crate::builtins::instance_has(host, i, slot);
+                    let proxy = PyClassInitializer::from(proxy);
+                    let proxy =
+                        match (has("__index__"), has("__call__")) {
+                            (false, false) => Py::new(py, proxy).map(|p| p.into_any()),
+                            (false, true) => Py::new(py, proxy.add_subclass(PyrsCallInstance))
+                                .map(|p| p.into_any()),
+                            (true, false) => Py::new(py, proxy.add_subclass(PyrsIndexInstance))
+                                .map(|p| p.into_any()),
+                            (true, true) => Py::new(
+                                py,
+                                proxy
+                                    .add_subclass(PyrsIndexInstance)
+                                    .add_subclass(PyrsIndexCallInstance),
+                            )
+                            .map(|p| p.into_any()),
+                        }
+                        .map_err(|e| e.to_string())?;
+                    with_identity(|m| m.borrow_mut().instances.insert(key, proxy.clone_ref(py)));
+                    Ok(proxy.into_bound(py))
+                }
+                // `foreign[1:]` — a mutable container held behind a handle (see
+                // `get_attr`) is sliced through CPython's own `__getitem__`, so the
+                // slice object has to cross. Each bound is `None` or an int.
+                Some(PyObj::Slice { lo, hi, step }) => {
+                    // Built through the `slice` builtin rather than `PySlice::new`,
+                    // because an omitted bound must cross as `None`: `xs[1:]` is
+                    // `slice(1, None)`, and a sentinel integer would be wrong the
+                    // moment the step is negative.
+                    let (lo, hi, step) = (lo.clone(), hi.clone(), step.clone());
+                    let bound = |b: &Value| match b {
+                        Value::Undef => Ok(py.None().into_bound(py)),
+                        other => value_to_py(host, py, other),
+                    };
+                    let a = bound(&lo)?;
+                    let b = bound(&hi)?;
+                    let c = bound(&step)?;
+                    py.import("builtins")
+                        .and_then(|m| m.getattr("slice"))
+                        .and_then(|f| f.call1((a, b, c)))
+                        .map_err(|e| e.to_string())
+                }
+                // A native `list[int]` / `tuple[int, bool]` handed to the CPython
+                // `typing` module (`Optional[tuple[int, int]]` in an annotation)
+                // crosses as a real `types.GenericAlias` over the converted origin
+                // and args, so `typing`'s `_type_check` accepts it.
+                Some(PyObj::GenericAlias { origin, args }) => {
+                    let (origin, args) = (origin.clone(), args.clone());
+                    let porigin = value_to_py(host, py, &origin)?;
+                    let pargs = marshal_seq(host, py, &args)?;
+                    let tup = PyTuple::new(py, pargs).map_err(|e| e.to_string())?;
+                    py.import("types")
+                        .and_then(|m| m.getattr("GenericAlias"))
+                        .and_then(|ga| ga.call1((porigin, tup)))
+                        .map_err(|e| e.to_string())
+                }
+                // A native PEP 604 union (`int | str`) crosses as `typing.Union[...]`
+                // over the converted members — CPython's own union of the same types.
+                Some(PyObj::Union { args }) => {
+                    let args = args.clone();
+                    let pargs = marshal_seq(host, py, &args)?;
+                    let tup = PyTuple::new(py, pargs).map_err(|e| e.to_string())?;
+                    py.import("typing")
+                        .and_then(|m| m.getattr("Union"))
+                        .and_then(|u| u.get_item(tup))
+                        .map_err(|e| e.to_string())
+                }
+                // A `property` (a class-namespace member crossing in a mirror, so
+                // `@dataclass` and `inspect` see a class that has one) crosses as
+                // CPython's own `property` over its accessors, each a callback
+                // into the pythonrs function.
+                Some(PyObj::Property {
+                    fget, fset, fdel, ..
+                }) => {
+                    let (fget, fset, fdel) = (fget.clone(), fset.clone(), fdel.clone());
+                    let pget = accessor_proxy(host, py, &fget)?;
+                    let pset = accessor_proxy(host, py, &fset)?;
+                    let pdel = accessor_proxy(host, py, &fdel)?;
+                    py.import("builtins")
+                        .and_then(|m| m.getattr("property"))
+                        .and_then(|p| p.call1((pget, pset, pdel)))
+                        .map_err(|e| e.to_string())
+                }
+                // A native function's code object crosses as a real CPython code
+                // object with the same `co_*` surface (no bytecode of its own), so
+                // `inspect.getsourcelines`, `inspect.isgeneratorfunction` and friends
+                // read what they read off a CPython function.
+                Some(PyObj::Code { def_id }) => {
+                    let p = host.code_parts(*def_id);
+                    mirror_helper(py)?
+                        .getattr("make_code")
+                        .and_then(|f| {
+                            f.call1((
+                                p.name,
+                                p.qualname,
+                                p.filename,
+                                p.firstlineno,
+                                p.argcount,
+                                p.posonly,
+                                p.kwonly,
+                                p.flags,
+                                PyTuple::new(py, &p.varnames)?,
+                            ))
+                        })
+                        .map_err(|e| e.to_string())
+                }
+                // Likewise a `functools.cached_property`; the class it lands in
+                // names it through `__set_name__`.
+                Some(PyObj::CachedProperty { func, .. }) => {
+                    let pfunc = accessor_proxy(host, py, &func.clone())?;
+                    py.import("functools")
+                        .and_then(|m| m.getattr("cached_property"))
+                        .and_then(|p| p.call1((pfunc,)))
+                        .map_err(|e| e.to_string())
+                }
+                Some(PyObj::Module { name, slot }) => module_to_py(host, py, name, *slot),
+                // A traceback (`e.__traceback__`, the third `__exit__` argument)
+                // crosses as its exception's CPython `__traceback__` — rebuilt by
+                // `exc_to_py` from the frames the exception was caught through —
+                // advanced to this node, so `traceback.format_exception(t, v, tb)`
+                // and `extract_tb(tb)` read the same frames on either side.
+                Some(PyObj::Traceback { idx, exc, .. }) => {
+                    let (idx, exc) = (*idx, exc.clone());
+                    let Some(pexc) = exc_to_py(host, py, &exc)? else {
+                        return Ok(py.None().into_bound(py));
+                    };
+                    let mut tb = pexc.getattr("__traceback__").map_err(|e| e.to_string())?;
+                    for _ in 0..idx {
+                        if tb.is_none() {
+                            break;
+                        }
+                        tb = tb.getattr("tb_next").map_err(|e| e.to_string())?;
+                    }
+                    Ok(tb)
+                }
+                _ => Err(crate::host::type_error(&format!(
+                    "cannot pass '{}' to a CPython stdlib call",
+                    host.type_name(v)
+                ))),
             }
-            _ => Err(crate::host::type_error(&format!(
-                "cannot pass '{}' to a CPython stdlib call",
-                host.type_name(v)
-            ))),
-        },
+        }
         _ => Err(crate::host::type_error(
             "unsupported value for CPython call",
         )),
@@ -3030,6 +3432,9 @@ fn py_to_value_node(host: &mut PyHost, py: Python, obj: &Bound<PyAny>) -> Result
     if let Some(cname) = exception_mirror_class(host, py, obj) {
         return Ok(host.alloc(PyObj::Class(cname)));
     }
+    if let Some(module) = module_from_view(host, obj) {
+        return Ok(module);
+    }
     if let Some(cname) = pristine_class(obj.get_type().as_any(), host.generation) {
         return instance_from_mirror(host, py, obj, cname);
     }
@@ -3078,6 +3483,8 @@ const TYPES_MODULE_TYPES: &[(&str, &str)] = &[
     ("NoneType", "NoneType"),
     ("NotImplementedType", "NotImplementedType"),
     ("ellipsis", "EllipsisType"),
+    ("frame", "FrameType"),
+    ("code", "CodeType"),
     ("generator", "GeneratorType"),
     ("coroutine", "CoroutineType"),
     ("async_generator", "AsyncGeneratorType"),
@@ -3706,6 +4113,118 @@ def install(native_warn, callback_frame):
     });
 }
 
+/// Whether CPython module `name` has been imported since `installed` was last
+/// asked about it, which then is set: the moment its hook goes in.
+fn first_seen(py: Python, name: &str, installed: &AtomicBool) -> bool {
+    if installed.load(Ordering::Relaxed) {
+        return false;
+    }
+    let loaded = py
+        .import("sys")
+        .and_then(|s| s.getattr("modules"))
+        .and_then(|m| m.contains(name))
+        .unwrap_or(false);
+    loaded && !installed.swap(true, Ordering::Relaxed)
+}
+
+/// Make `inspect.currentframe` and `inspect.stack` start at the pythonrs frame
+/// that calls them, which has no CPython frame.
+fn install_inspect_hook(py: Python) {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if !first_seen(py, "inspect", &INSTALLED) {
+        return;
+    }
+    let code = cr#"
+import inspect
+
+def install(getframe):
+    def stack(context=1):
+        return inspect.getouterframes(getframe(), context)
+    stack.__doc__ = inspect.stack.__doc__
+    inspect.currentframe = getframe
+    inspect.stack = stack
+"#;
+    let _ = PyModule::from_code(py, code, c"<pythonrs-inspect>", c"_pythonrs_inspect").and_then(
+        |helper| {
+            helper
+                .getattr("install")?
+                .call1((wrap_pyfunction!(_native_frame, py)?,))
+        },
+    );
+}
+
+/// `sys._getframe(0)` of the pythonrs code that made the running call.
+#[pyfunction]
+fn _native_frame(py: Python) -> PyResult<Option<Py<PyAny>>> {
+    with_host(|h| {
+        h.current_frame_object(0)
+            .map(|f| value_to_py(h, py, &f).map(|b| b.unbind()))
+            .transpose()
+    })
+    .map_err(rs_err)
+}
+
+/// Make `logging`'s `findCaller` see pythonrs frames: a record's `funcName`,
+/// `lineno` and `pathname` are the caller's, which has no CPython frame. The
+/// walk starts as CPython's own and, where it would step out of the CPython
+/// frames of the call, continues through the pythonrs stack. Installed once, by
+/// the first import that brings `logging` in.
+fn install_logging_hook(py: Python) {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if !first_seen(py, "logging", &INSTALLED) {
+        return;
+    }
+    let code = cr#"
+import logging, sys
+
+def install(callback_frame, native_caller):
+    cls = logging.Logger
+    orig = cls.findCaller
+    internal = logging._is_internal_frame
+
+    def findCaller(self, stack_info=False, stacklevel=1):
+        f = sys._getframe(0)
+        stop = callback_frame()
+        level = stacklevel
+        while level > 0:
+            f = f.f_back
+            if f is None or id(f) == stop:
+                caller = native_caller(level)
+                if caller is None:
+                    break
+                filename, lineno, name, stack = caller
+                if stack_info:
+                    sinfo = "Stack (most recent call last):\n" + stack.rstrip("\n")
+                else:
+                    sinfo = None
+                return filename, lineno, name, sinfo
+            if not internal(f):
+                level -= 1
+        return orig(self, stack_info, stacklevel)
+
+    findCaller.__doc__ = orig.__doc__
+    findCaller.__code__ = findCaller.__code__.replace(co_filename=logging._srcfile)
+    cls.findCaller = findCaller
+"#;
+    let _ = PyModule::from_code(py, code, c"<pythonrs-logging>", c"_pythonrs_logging").and_then(
+        |helper| {
+            helper.getattr("install")?.call1((
+                wrap_pyfunction!(_callback_frame, py)?,
+                wrap_pyfunction!(_native_caller, py)?,
+            ))
+        },
+    );
+}
+
+/// The pythonrs half of [`install_logging_hook`]: `(filename, line, scope,
+/// stack text)` of the pythonrs frame `level` out from the call.
+#[pyfunction]
+fn _native_caller(level: usize) -> Option<(String, u32, String, String)> {
+    let ((file, line, name), stack) =
+        crate::host::try_with_host(|h| h.caller_frame(level)).flatten()?;
+    Some((file, line, name, stack))
+}
+
 /// The `__warningregistry__` of pythonrs module `module` ([`WARN_REGISTRIES`]).
 fn warn_registry<'py>(py: Python<'py>, module: &str) -> Result<Bound<'py, PyAny>, String> {
     let registry_id = {
@@ -3784,7 +4303,15 @@ fn invoke_bound(
     if let Some(r) = warn_from_pythonrs(py, callable, args, kwargs) {
         return r;
     }
-    let (arg_tuple, kw) = with_host(|h| build_call_args(h, py, args, kwargs))?;
+    let traces = with_host(|h| WholeTraces::enter(py, h, args.iter().chain(&h.exc)));
+    let marshalled = with_host(|h| build_call_args(h, py, args, kwargs));
+    let (arg_tuple, kw) = match marshalled {
+        Ok(marshalled) => marshalled,
+        Err(e) => {
+            traces.leave(false);
+            return Err(e);
+        }
+    };
     // The exception pythonrs is handling is the one CPython's `sys.exc_info()`
     // reports for the duration of the call.
     let handled = with_host(|h| {
@@ -3793,9 +4320,9 @@ fn invoke_bound(
             .and_then(|e| exc_to_py(h, py, &e).ok().flatten())
     });
     let _handling = handled.as_ref().and_then(HandledException::enter);
-    let result = callable
-        .call(&arg_tuple, kw.as_ref())
-        .map_err(|e| pyerr_to_error(py, &e))?;
+    let result = callable.call(&arg_tuple, kw.as_ref());
+    traces.leave(result.is_err());
+    let result = result.map_err(|e| pyerr_to_error(py, &e))?;
     with_host(|h| {
         // The call returned normally, so any exception that passed through a
         // pythonrs callback underneath it was handled on CPython's side: the
@@ -4062,7 +4589,13 @@ struct PyrsCallable {
 /// path.
 fn native_signature(py: Python, target: &Value) -> PyResult<Option<Py<PyAny>>> {
     let (func, bound) = match with_host(|h| h.get(target).cloned()) {
+        // A `functools.wraps` wrapper's signature is that of what it wraps,
+        // which `inspect` finds through `__wrapped__`.
+        Some(PyObj::Func(_)) if crate::builtins::raw_getattr(target, "__wrapped__").is_ok() => {
+            return Ok(None)
+        }
         Some(PyObj::Func(_)) => (target.clone(), false),
+        Some(PyObj::StaticMethod(f)) => return native_signature(py, &f),
         Some(PyObj::BoundMethod { func, .. })
             if with_host(|h| matches!(h.get(&func), Some(PyObj::Func(_)))) =>
         {
@@ -4268,34 +4801,43 @@ impl PyrsCallable {
         args: &Bound<PyTuple>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let _entry = crate::host::threads::Entry::new();
-        let to_pyerr = |e: String| pyo3::exceptions::PyRuntimeError::new_err(e);
-        // Marshal CPython args → pythonrs values (host borrow window).
-        let rs_args: Vec<Value> = with_host(|h| {
-            args.iter()
-                .map(|a| py_to_value(h, py, &a))
-                .collect::<Result<_, _>>()
-        })
-        .map_err(to_pyerr)?;
-        let rs_kwargs: Vec<(String, Value)> = match kwargs {
-            None => Vec::new(),
-            Some(d) => with_host(|h| {
-                d.iter()
-                    .map(|(k, v)| {
-                        let key = k.str().map_err(|e| e.to_string())?.to_string();
-                        Ok((key, py_to_value(h, py, &v)?))
-                    })
-                    .collect::<Result<_, String>>()
-            })
-            .map_err(to_pyerr)?,
-        };
-        // Run the fusevm callable with NO host borrow held (invoke re-enters it).
-        let result = run_for_cpython(|| crate::host::invoke(&self.target, rs_args, rs_kwargs))?;
-        // Marshal the result back to a CPython object (host borrow window).
-        with_host(|h| value_to_py(h, py, &result))
-            .map(|b| b.unbind())
-            .map_err(to_pyerr)
+        call_native(py, &self.target, args, kwargs)
     }
+}
+
+/// Call pythonrs callable `target` for CPython code.
+fn call_native(
+    py: Python,
+    target: &Value,
+    args: &Bound<PyTuple>,
+    kwargs: Option<&Bound<PyDict>>,
+) -> PyResult<Py<PyAny>> {
+    let _entry = crate::host::threads::Entry::new();
+    // Marshal CPython args → pythonrs values (host borrow window).
+    let rs_args: Vec<Value> = with_host(|h| {
+        args.iter()
+            .map(|a| py_to_value(h, py, &a))
+            .collect::<Result<_, _>>()
+    })
+    .map_err(rs_err)?;
+    let rs_kwargs: Vec<(String, Value)> = match kwargs {
+        None => Vec::new(),
+        Some(d) => with_host(|h| {
+            d.iter()
+                .map(|(k, v)| {
+                    let key = k.str().map_err(|e| e.to_string())?.to_string();
+                    Ok((key, py_to_value(h, py, &v)?))
+                })
+                .collect::<Result<_, String>>()
+        })
+        .map_err(rs_err)?,
+    };
+    // Run the fusevm callable with NO host borrow held (invoke re-enters it).
+    let result = run_for_cpython(|| crate::host::invoke(target, rs_args, rs_kwargs))?;
+    // Marshal the result back to a CPython object (host borrow window).
+    with_host(|h| value_to_py(h, py, &result))
+        .map(|b| b.unbind())
+        .map_err(rs_err)
 }
 
 impl PyrsCallable {
@@ -4602,6 +5144,14 @@ impl PyrsIterator {
 
     fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {
         slf
+    }
+
+    /// `operator.length_hint` and the constructors that presize ask this.
+    fn __length_hint__(&self, py: Python) -> PyResult<Py<PyAny>> {
+        match crate::builtins::iterator_length_hint(&self.target).map_err(rs_err_typed)? {
+            Value::Int(n) => Ok(PyInt::new(py, n).into_any().unbind()),
+            _ => Ok(py.NotImplemented()),
+        }
     }
 
     fn __next__(&self, py: Python) -> PyResult<Option<Py<PyAny>>> {
@@ -4932,7 +5482,7 @@ pub fn is_traceback(id: u32) -> bool {
 /// The ffi handle of the `__traceback__` of the CPython exception at `handle`.
 pub fn traceback_handle(handle: u32) -> Option<u32> {
     Python::attach(|py| {
-        let tb = fetch(py, handle).ok()?.getattr("__traceback__").ok()?;
+        let tb = own_traceback(&fetch(py, handle).ok()?).ok()?;
         (!tb.is_none()).then(|| store(tb.unbind()))
     })
 }
@@ -5119,7 +5669,7 @@ fn call_err(e: String, outer: Option<Value>) -> pyo3::PyErr {
         let handle = with_host(|h| h.cpython_raised_for_err(&e))?;
         Python::attach(|py| {
             let exc = fetch(py, handle).ok()?;
-            let tail = exc.getattr("__traceback__").ok()?;
+            let tail = own_traceback(&exc).ok()?;
             set_traceback(py, &exc, with_host(|h| h.unwound_frames()), Some(tail));
             Some(pyo3::PyErr::from_value(exc))
         })
@@ -5246,7 +5796,17 @@ impl PyrsInstance {
             Ok(v) => with_host(|h| value_to_py(h, py, &v))
                 .map(|b| b.unbind())
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err),
-            Err(e) => Err(pyo3::exceptions::PyAttributeError::new_err(e)),
+            Err(e) => {
+                // The signature of an object with a `__call__` is that method's.
+                if name == "__signature__" {
+                    if let Ok(call) = with_host(|h| h.get_attr(&self.target, "__call__")) {
+                        if let Some(sig) = native_signature(py, &call)? {
+                            return Ok(sig);
+                        }
+                    }
+                }
+                Err(pyo3::exceptions::PyAttributeError::new_err(e))
+            }
         }
     }
 
@@ -5320,10 +5880,48 @@ impl PyrsInstance {
     }
 }
 
+// A [`PyrsInstance`] whose class defines `__call__`, so CPython code that takes
+// a callable (`json.dumps(default=obj)`, `executor.submit(obj)`) can call it,
+// and `callable()` answers no for every other instance.
+#[pyclass(extends = PyrsInstance)]
+struct PyrsCallInstance;
+
+#[pymethods]
+impl PyrsCallInstance {
+    #[pyo3(signature = (*args, **kwargs))]
+    fn __call__(
+        slf: PyRef<Self>,
+        py: Python,
+        args: &Bound<PyTuple>,
+        kwargs: Option<&Bound<PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let target = slf.as_super().target.clone();
+        call_native(py, &target, args, kwargs)
+    }
+}
+
+// Both slots: a class that defines `__index__` and `__call__`.
+#[pyclass(extends = PyrsIndexInstance)]
+struct PyrsIndexCallInstance;
+
+#[pymethods]
+impl PyrsIndexCallInstance {
+    #[pyo3(signature = (*args, **kwargs))]
+    fn __call__(
+        slf: PyRef<Self>,
+        py: Python,
+        args: &Bound<PyTuple>,
+        kwargs: Option<&Bound<PyDict>>,
+    ) -> PyResult<Py<PyAny>> {
+        let target = slf.as_super().as_super().target.clone();
+        call_native(py, &target, args, kwargs)
+    }
+}
+
 // A [`PyrsInstance`] whose class defines `__index__`: the one slot CPython
 // reads to take an object as an integer. The method runs on the fusevm side
 // and its result is checked as CPython's `PyNumber_Index` checks it.
-#[pyclass(extends = PyrsInstance)]
+#[pyclass(extends = PyrsInstance, subclass)]
 struct PyrsIndexInstance;
 
 #[pymethods]
@@ -6017,7 +6615,7 @@ pub fn binary_op_cb(func: &str, a: &Value, b: &Value) -> Result<Value, String> {
             .import("operator")
             .and_then(|m| m.getattr(func))
             .map_err(|e| e.to_string())?;
-        let res = op.call1((pa, pb)).map_err(|e| e.to_string())?;
+        let res = op.call1((pa, pb)).map_err(|e| pyerr_to_error(py, &e))?;
         with_host(|h| py_to_value(h, py, &res))
     })
 }

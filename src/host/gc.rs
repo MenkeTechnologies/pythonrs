@@ -563,7 +563,10 @@ impl PyHost {
             PyObj::BoundMethod { recv, func } => m.values([recv, func]),
             PyObj::Traceback { exc, .. } => m.value(exc),
             PyObj::Iter(IterState::Seq { items, .. }) => m.values(items),
-            PyObj::Iter(IterState::DictKeys { keys, .. }) => m.values(keys),
+            PyObj::Iter(IterState::Live(c)) => {
+                m.value(&c.source);
+                m.values(c.last.iter().chain(&c.order));
+            }
             PyObj::Iter(IterState::RangeIter { .. } | IterState::BigRangeIter { .. }) => {}
             PyObj::MapObj { func, sources, .. } => {
                 m.value(func);

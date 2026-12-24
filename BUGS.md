@@ -2040,7 +2040,7 @@ written.
   non-iterator as `'N' object is not an iterator`.
 - **Every builtin iterator reports its own CPython type name.** All of them
   answered `iterator` — the name CPython reserves for the `__getitem__` sequence
-  iterator alone. The snapshot cursor now carries an `IterKind` tag, so
+  iterator alone. The iterator cursor now carries an `IterKind` tag, so
   `type(iter(x)).__name__` is `list_iterator` / `tuple_iterator` /
   `str_ascii_iterator` / `str_iterator` / `bytes_iterator` /
   `bytearray_iterator` / `set_iterator` / `memory_iterator` /
@@ -3019,14 +3019,15 @@ written.
 - **Open from a parity probe against CPython 3.14.8.** Measured, not fixed:
   a nested unpacking target
   (`a, (b, c) = 1, (2,)`) carets the outer target, CPython the inner one.
-- **A builtin container iterator walks a snapshot.** `iter(list)`, `iter(dict)`
-  and the other `IterState::Seq`/`DictKeys` cursors copy the items when the
-  iterator is made, so `L = [1, 2]; it = iter(L); L.append(3); list(it)` is
-  `[1, 2]` (CPython `[1, 2, 3]`), a dict grown during iteration ends with
-  `StopIteration` instead of `RuntimeError: dictionary changed size during
-  iteration`, and an iterator has no `__length_hint__` (`operator.length_hint`
-  answers 0). Live cursors over the container are a representation change, not
-  a local fix.
+- **A dict changed under its iterator, size kept.** Deleting a key and adding
+  another inside `for k in d` raises `RuntimeError: dictionary keys changed
+  during iteration` once every original key is passed. CPython raises it only
+  when its entry table was not compacted in between, which depends on the
+  table's spare capacity: `d = {1: 1, 2: 2, 3: 3}; for k in d: d[-k] =
+  d.pop(k)` finishes there and raises here.
+- **A code object's name tables are empty.** `co_names`, `co_consts` and
+  `co_cellvars` are `()`, a variable captured by a nested function is listed in
+  `co_varnames`, and `co_code` does not exist.
 - **`m.lastindex` / `m.lastgroup` for a group closed inside a look-ahead.**
   Neither engine reports the order in which groups closed, so `lastindex` is
   rebuilt from the result: the group ending last, ties going to the group whose

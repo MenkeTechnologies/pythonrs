@@ -516,19 +516,20 @@ fn print_to_stderr_does_not_error() {
 #[test]
 fn main_module_dunders_are_bound() {
     // CPython binds `__doc__`/`__package__`/`__spec__` in `__main__` before the
-    // body runs; reading one must not raise `NameError`. `__cached__` names the
-    // bytecode file, so it exists only when there IS a script file.
+    // body runs; reading one must not raise `NameError`. `__file__` exists only
+    // when there IS a script file, and CPython 3.15 no longer binds
+    // `__cached__` at all.
     assert_eq!(
         g("x = (__name__, __doc__, __package__, __spec__)", "x"),
         "('__main__', None, None, None)"
     );
     assert_eq!(
-        g("x = '__cached__' in globals()", "x"),
+        g("x = '__file__' in globals()", "x"),
         "False",
-        "`python -c` has no script file, so no __cached__"
+        "`python -c` has no script file, so no __file__"
     );
     let r = run_program_report(
-        "x = ('__cached__' in globals(), __cached__)",
+        "x = ('__cached__' in globals(), __file__)",
         vec!["prog.py".to_string()],
         Some("prog.py".to_string()),
         "prog.py",
@@ -540,7 +541,7 @@ fn main_module_dunders_are_bound() {
             let v = h.read_global("x").expect("x unbound");
             h.repr_of(&v)
         }),
-        "(True, None)"
+        "(False, 'prog.py')"
     );
 }
 

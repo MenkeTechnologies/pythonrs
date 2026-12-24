@@ -1753,14 +1753,15 @@ pub enum AttrDel {
     },
 }
 
-/// Which concrete iterator type a snapshot-backed cursor is standing in for.
+/// Which concrete iterator type a cursor is standing in for.
 ///
 /// CPython gives every builtin container its own iterator type, and the name is
 /// observable through `type(it).__name__` and the default `repr`. pythonrs walks
-/// most of them with one snapshot cursor ([`IterState::Seq`]), so the source
-/// type would otherwise be erased and every iterator would answer `iterator` —
-/// the name CPython reserves for the `__getitem__` sequence iterator alone.
-/// Carrying the tag keeps the answer CPython's without a type per container.
+/// all of them with two cursors ([`IterState::Live`] over a container,
+/// [`IterState::Seq`] over computed items), so the source type would otherwise
+/// be erased and every iterator would answer `iterator` — the name CPython
+/// reserves for the `__getitem__` sequence iterator alone. Carrying the tag
+/// keeps the answer CPython's without a type per container.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IterKind {
     /// `PySeqIter_Type` — the `__getitem__` protocol fallback, and the default
@@ -1840,6 +1841,39 @@ impl IterKind {
             _ => IterKind::Reversed,
         }
     }
+
+    /// Whether a cursor of this kind walks its container from the end.
+    fn is_reverse(self) -> bool {
+        matches!(
+            self,
+            IterKind::ListReverse
+                | IterKind::Reversed
+                | IterKind::DictReverseKey
+                | IterKind::DictReverseValue
+                | IterKind::DictReverseItem
+        )
+    }
+}
+
+/// A cursor over a container itself, so a change made to the container while it
+/// is being walked is seen (`list`, `bytearray`) or refused (`dict`, `set`,
+/// `deque`) as CPython's own iterator types do.
+#[derive(Clone)]
+pub struct LiveCursor {
+    /// The container, let go of (`Undef`) once the cursor is exhausted.
+    source: Value,
+    kind: IterKind,
+    /// The index of the next item; for a reverse cursor, one more than it.
+    pos: usize,
+    /// The size a container that must not change size had at the start.
+    size: usize,
+    /// The items still to come if nothing changes (dict cursors).
+    left: usize,
+    /// The key (`dict`) or item (`deque`) handed out last, by which a change
+    /// that left the size alone is noticed.
+    last: Option<Value>,
+    /// A `set`'s items in iteration order, which its hash table decides.
+    order: Vec<Value>,
 }
 
 /// Iterator cursor state.
@@ -1850,6 +1884,7 @@ pub enum IterState {
         idx: usize,
         kind: IterKind,
     },
+    Live(Box<LiveCursor>),
     RangeIter {
         cur: i64,
         stop: i64,
@@ -1860,10 +1895,18 @@ pub enum IterState {
         stop: num_bigint::BigInt,
         step: num_bigint::BigInt,
     },
-    DictKeys {
-        keys: Vec<Value>,
-        idx: usize,
-    },
+}
+
+impl IterState {
+    /// The iterator type this cursor stands in for.
+    fn kind(&self) -> IterKind {
+        match self {
+            IterState::Seq { kind, .. } => *kind,
+            IterState::Live(c) => c.kind,
+            IterState::RangeIter { .. } => IterKind::Range,
+            IterState::BigRangeIter { .. } => IterKind::LongRange,
+        }
+    }
 }
 
 // ── I/O side table ───────────────────────────────────────────────────────────
@@ -2591,6 +2634,9 @@ pub struct Frame {
     /// nested functions (methods, comprehensions), so a closure defined here
     /// captures the class body's PARENT env, skipping the class namespace.
     pub is_class_body: bool,
+    /// The mapping a metaclass `__prepare__` supplied for the class body running
+    /// here: the body's stores and deletes go through it as they happen.
+    pub class_ns: Option<Value>,
     pub self_obj: Option<Value>,
     pub owner: Option<String>,
     /// The scope name shown in a traceback frame (`<module>`, a function name, or
@@ -2628,6 +2674,7 @@ impl Frame {
             nonlocals_decl: NameSet::default(),
             locals_set: Rc::new(HashSet::default()),
             is_class_body: false,
+            class_ns: None,
             self_obj: None,
             owner: None,
             name: Rc::from("<module>"),
@@ -3355,6 +3402,9 @@ fn prefetch_foreign_display(v: &Value) {
         }
         let kind = with_host(|h| match h.get(v) {
             Some(PyObj::Foreign(f)) => Kind::Foreign(*f),
+            Some(PyObj::Exception { .. }) => h
+                .foreign_exception_handle(v)
+                .map_or(Kind::None, Kind::Foreign),
             Some(PyObj::List(l)) | Some(PyObj::Tuple(l)) => Kind::Children(l.clone()),
             Some(PyObj::Set(s)) | Some(PyObj::Frozenset(s)) => {
                 Kind::Children(s.values().cloned().collect())
@@ -3489,12 +3539,10 @@ pub fn init_runtime(
             h.set_global(dunder, Value::Undef);
         }
         h.pending_main_dunders = true;
-        // `__file__` and `__cached__` follow, in that order — they exist only
-        // when there IS a script (`python -c` has neither).
+        // `__file__` follows, when there IS a script (`python -c` has none).
         if let Some(path) = main_file {
             let f = h.new_str(path);
             h.set_global("__file__", f);
-            h.set_global("__cached__", Value::Undef);
         }
     });
 }
@@ -3616,6 +3664,7 @@ impl PyHost {
                 nonlocals_decl: NameSet::default(),
                 locals_set: Rc::new(HashSet::default()),
                 is_class_body: false,
+                class_ns: None,
                 self_obj: None,
                 owner: None,
                 name: Rc::from("<module>"),
@@ -3758,6 +3807,21 @@ impl PyHost {
                 slot.1 = context;
             }
         }
+    }
+
+    /// `exc` and every exception its `__cause__`/`__context__` links reach;
+    /// nothing for a value that is no exception.
+    pub fn exc_chain(&self, exc: &Value) -> Vec<Value> {
+        let mut chain = Vec::new();
+        let mut todo = vec![exc.clone()];
+        while let Some(e) = todo.pop() {
+            if self.is_exception_value(&e) && !chain.contains(&e) {
+                let (cause, context) = self.exc_link(&e);
+                todo.extend([cause, context]);
+                chain.push(e);
+            }
+        }
+        chain
     }
 
     /// Read `__cause__` (`.0`) / `__context__` (`.1`) for an exception object.
@@ -4703,6 +4767,11 @@ impl PyHost {
     }
 
     // ── scope / names ────────────────────────────────────────────────────
+    /// The metaclass mapping the running class body stores through
+    /// ([`Frame::class_ns`]).
+    pub fn class_namespace(&self) -> Option<Value> {
+        self.frame().class_ns.clone()
+    }
     fn frame(&self) -> &Frame {
         self.frames.last().unwrap()
     }
@@ -5151,6 +5220,13 @@ impl PyHost {
         }
     }
 
+    /// The names bound in module slot `slot`.
+    pub fn module_global_names(&self, slot: usize) -> Vec<String> {
+        self.module_globals
+            .get(slot)
+            .map_or_else(Vec::new, |g| g.keys().cloned().collect())
+    }
+
     /// One global of module slot `slot` (`0` is `__main__`), if bound.
     pub fn module_global(&self, slot: usize, name: &str) -> Option<Value> {
         self.module_globals.get(slot)?.get(name).cloned()
@@ -5400,13 +5476,8 @@ impl PyHost {
             _ => match foreign {
                 #[cfg(feature = "stdlib-ffi")]
                 Some(id) => {
-                    let all = crate::ffi::get_attr(self, id, "__all__").map_err(|_| {
-                        type_error(
-                            "'import *' from this module needs an __all__ it does not define",
-                        )
-                    })?;
                     let mut out = Vec::new();
-                    for n in self.str_sequence(&all)? {
+                    for n in crate::ffi::star_names(id)? {
                         if let Ok(v) = crate::ffi::get_attr(self, id, &n) {
                             out.push((n, v));
                         }
@@ -6214,11 +6285,8 @@ impl PyHost {
                 },
                 Some(PyObj::Exception { class, .. }) => class.clone(),
                 // Every builtin container has its own iterator type in CPython;
-                // the snapshot cursor carries which one it is standing in for.
-                Some(PyObj::Iter(IterState::Seq { kind, .. })) => kind.type_name().into(),
-                Some(PyObj::Iter(IterState::RangeIter { .. })) => "range_iterator".into(),
-                Some(PyObj::Iter(IterState::BigRangeIter { .. })) => "longrange_iterator".into(),
-                Some(PyObj::Iter(IterState::DictKeys { .. })) => "dict_keyiterator".into(),
+                // the cursor carries which one it is standing in for.
+                Some(PyObj::Iter(st)) => st.kind().type_name().into(),
                 Some(PyObj::Zip { .. }) => "zip".into(),
                 Some(PyObj::MapObj { .. }) => "map".into(),
                 Some(PyObj::FilterObj { .. }) => "filter".into(),
@@ -6756,15 +6824,9 @@ impl PyHost {
                 // `type(it).__name__` already reported, module-qualified where the
                 // type lives outside builtins (`collections._deque_iterator`).
                 Some(PyObj::Iter(st)) => {
-                    let name = match st {
-                        IterState::Seq {
-                            kind: IterKind::Deque,
-                            ..
-                        } => "collections._deque_iterator",
-                        IterState::Seq { kind, .. } => kind.type_name(),
-                        IterState::RangeIter { .. } => "range_iterator",
-                        IterState::BigRangeIter { .. } => "longrange_iterator",
-                        IterState::DictKeys { .. } => "dict_keyiterator",
+                    let name = match st.kind() {
+                        IterKind::Deque => "collections._deque_iterator",
+                        kind => kind.type_name(),
                     };
                     format!("<{name} object at 0x{:012x}>", self.addr_of(v))
                 }
@@ -6936,6 +6998,14 @@ impl PyHost {
     }
 
     fn exc_str(&self, v: &Value, class: &str, args: &[Value]) -> String {
+        // An exception of a CPython class has that class's `__str__`.
+        #[cfg(feature = "stdlib-ffi")]
+        if let Some(id) = self.foreign_exception_handle(v) {
+            return match pending_display_get(id) {
+                Some((s, _)) => s,
+                None => crate::ffi::str_of(id),
+            };
+        }
         if is_syntax_error_class(class) {
             return self.syntax_error_str(v);
         }
@@ -7219,6 +7289,14 @@ impl PyHost {
                 // of `tp_name` after its last dot: `re.PatternError('x')` reprs
                 // as `PatternError('x')`.
                 Some(PyObj::Exception { class, args }) => {
+                    // An exception of a CPython class has that class's `__repr__`.
+                    #[cfg(feature = "stdlib-ffi")]
+                    if let Some(id) = self.foreign_exception_handle(v) {
+                        return match pending_display_get(id) {
+                            Some((_, r)) => r,
+                            None => crate::ffi::repr_of(id),
+                        };
+                    }
                     let mut inner: Vec<String> = args.iter().map(|a| self.repr_of(a)).collect();
                     // `ImportError_repr` adds the `name` and `path` members that
                     // were set, as the keywords that would set them.
@@ -10297,25 +10375,15 @@ impl PyHost {
         }
     }
 
-    /// The non-native binary operators (`/ // % ** @ & | ^ << >>`).
+    /// The non-native binary operators (`/ // % ** @ & | ^ << >>`). An operand
+    /// that runs user code goes through [`foreign_binop`] first, outside the
+    /// host borrow.
     pub fn binop(&mut self, tag: i64, a: &Value, b: &Value) -> Result<Value, String> {
         // A CPython `Foreign` operand (stdlib-ffi) for `/ // % ** @ & | ^ << >>`
         // routes through the bridge (`Decimal / Decimal`, an `IntFlag | IntFlag`, …).
         #[cfg(feature = "stdlib-ffi")]
         if self.foreign_id(a).is_some() || self.foreign_id(b).is_some() {
-            let func = match tag {
-                binop::DIV => "truediv",
-                binop::FLOORDIV => "floordiv",
-                binop::MOD => "mod",
-                binop::POW => "pow",
-                binop::MATMUL => "matmul",
-                binop::BITAND => "and_",
-                binop::BITOR => "or_",
-                binop::BITXOR => "xor",
-                binop::SHL => "lshift",
-                binop::SHR => "rshift",
-                _ => return Err(type_error("unknown binop")),
-            };
+            let func = operator_function(tag).ok_or_else(|| type_error("unknown binop"))?;
             return crate::ffi::binary_op(self, func, a, b);
         }
         let ai = self.as_int(a);
@@ -12839,13 +12907,225 @@ impl PyHost {
         }
     }
 
+    /// A cursor of `kind` over the container `source`, or `None` for one that
+    /// has no live cursor.
+    fn live_cursor(&self, source: &Value, kind: IterKind) -> Option<LiveCursor> {
+        let mut order = Vec::new();
+        let size = match self.get(source)? {
+            PyObj::List(l) | PyObj::Tuple(l) => l.len(),
+            PyObj::Bytearray(b) => b.len(),
+            PyObj::Deque { items, .. } => items.len(),
+            PyObj::Dict(d) => d.len(),
+            PyObj::Set(s) | PyObj::Frozenset(s) => {
+                order = self.set_ordered_values(source, s);
+                s.len()
+            }
+            _ => return None,
+        };
+        Some(LiveCursor {
+            source: source.clone(),
+            kind,
+            pos: if kind.is_reverse() { size } else { 0 },
+            size,
+            left: size,
+            last: None,
+            order,
+        })
+    }
+
+    /// `iter(v)` (`reversed(v)` when `reverse`) for a container or dict view a
+    /// [`LiveCursor`] walks; `None` for any other value.
+    pub fn live_iter(&mut self, v: &Value, reverse: bool) -> Option<Value> {
+        let (source, kind) = match self.get(v)? {
+            PyObj::DictView { dict, .. } => (dict.clone(), self.view_iter_kind(v)),
+            obj => {
+                let kind = match obj {
+                    PyObj::List(_) => IterKind::List,
+                    PyObj::Tuple(_) => IterKind::Tuple,
+                    PyObj::Bytearray(_) => IterKind::Bytearray,
+                    PyObj::Deque { .. } => IterKind::Deque,
+                    PyObj::Dict(_) => IterKind::DictKey,
+                    PyObj::Set(_) | PyObj::Frozenset(_) if !reverse => IterKind::Set,
+                    _ => return None,
+                };
+                (v.clone(), kind)
+            }
+        };
+        let kind = if reverse { kind.reversed() } else { kind };
+        let cursor = self.live_cursor(&source, kind)?;
+        Some(self.alloc(PyObj::Iter(IterState::Live(Box::new(cursor)))))
+    }
+
+    /// Advance the live cursor `it`.
+    fn live_next(&mut self, it: &Value) -> Result<Option<Value>, String> {
+        /// What a step found, read before the cursor is written back.
+        enum Found {
+            Item(Value),
+            Pair(Value, Value),
+            Byte(u8),
+            End,
+            Changed(&'static str),
+            /// A dict whose size is unchanged has a key too many.
+            Rekeyed,
+        }
+        let Some(PyObj::Iter(IterState::Live(c))) = self.get(it) else {
+            return Err(type_error("not an iterator"));
+        };
+        let reverse = c.kind.is_reverse();
+        let mut pos = c.pos;
+        let mut last = None;
+        let at = |pos: usize| {
+            if reverse {
+                pos.checked_sub(1)
+            } else {
+                Some(pos)
+            }
+        };
+        let found = match self.get(&c.source) {
+            Some(PyObj::List(l)) | Some(PyObj::Tuple(l)) => match at(pos).and_then(|i| l.get(i)) {
+                Some(v) => Found::Item(v.clone()),
+                None => Found::End,
+            },
+            Some(PyObj::Bytearray(b)) => match at(pos).and_then(|i| b.get(i)) {
+                Some(b) => Found::Byte(*b),
+                None => Found::End,
+            },
+            Some(PyObj::Deque { items, .. }) => {
+                let previous = if reverse {
+                    Some(pos)
+                } else {
+                    pos.checked_sub(1)
+                };
+                let moved =
+                    c.last.is_some() && previous.and_then(|i| items.get(i)) != c.last.as_ref();
+                if items.len() != c.size || moved {
+                    Found::Changed("deque mutated during iteration")
+                } else {
+                    match at(pos).and_then(|i| items.get(i)) {
+                        Some(v) => {
+                            last = Some(v.clone());
+                            Found::Item(v.clone())
+                        }
+                        None => Found::End,
+                    }
+                }
+            }
+            Some(PyObj::Set(s)) | Some(PyObj::Frozenset(s)) => {
+                if s.len() != c.size {
+                    Found::Changed("Set changed size during iteration")
+                } else {
+                    match c.order.get(pos) {
+                        Some(v) => Found::Item(v.clone()),
+                        None => Found::End,
+                    }
+                }
+            }
+            Some(PyObj::Dict(d)) if d.len() != c.size => {
+                Found::Changed("dictionary changed size during iteration")
+            }
+            Some(PyObj::Dict(d)) => {
+                let key_at = |i: usize| d.get_index(i).map(|(_, (k, _))| k);
+                // The key handed out last is no longer where it was: entries
+                // before it are gone, or it is itself (and, the size being the
+                // same, as many were added at the end).
+                if let Some(key) = c.last.as_ref().filter(|_| !reverse) {
+                    if pos > 0 && key_at(pos - 1) != Some(key) {
+                        pos = (0..pos - 1)
+                            .rev()
+                            .find(|i| key_at(*i) == Some(key))
+                            .map_or(pos - 1, |i| i + 1);
+                    }
+                }
+                match at(pos).and_then(|i| d.get_index(i)) {
+                    Some(_) if c.left == 0 => Found::Rekeyed,
+                    Some((_, (k, v))) => {
+                        last = Some(k.clone());
+                        match c.kind {
+                            IterKind::DictKey | IterKind::DictReverseKey => Found::Item(k.clone()),
+                            IterKind::DictValue | IterKind::DictReverseValue => {
+                                Found::Item(v.clone())
+                            }
+                            _ => Found::Pair(k.clone(), v.clone()),
+                        }
+                    }
+                    None => Found::End,
+                }
+            }
+            _ => Found::End,
+        };
+        if let Some(PyObj::Iter(IterState::Live(c))) = self.get_mut(it) {
+            match found {
+                Found::End | Found::Rekeyed => c.source = Value::Undef,
+                // Every later step reports the change again.
+                Found::Changed(_) => c.size = usize::MAX,
+                _ => {
+                    c.pos = if reverse { pos - 1 } else { pos + 1 };
+                    c.left = c.left.saturating_sub(1);
+                    c.last = last;
+                }
+            }
+        }
+        match found {
+            Found::Item(v) => Ok(Some(v)),
+            Found::Pair(k, v) => Ok(Some(self.new_tuple(vec![k, v]))),
+            Found::Byte(b) => Ok(Some(Value::Int(b.into()))),
+            Found::End => Ok(None),
+            Found::Changed(what) => Err(format!("RuntimeError: {what}")),
+            Found::Rekeyed => Err("RuntimeError: dictionary keys changed during iteration".into()),
+        }
+    }
+
+    /// `it.__length_hint__()` for a native container or range iterator: how many
+    /// items it still has, 0 for one whose container changed under it.
+    pub fn iter_length_hint(&self, it: &Value) -> Option<Value> {
+        let Some(PyObj::Iter(state)) = self.get(it) else {
+            return None;
+        };
+        let left = match state {
+            IterState::Seq { items, idx, .. } => items.len() - idx,
+            IterState::Live(c) => {
+                let len = match self.get(&c.source) {
+                    Some(PyObj::List(l)) | Some(PyObj::Tuple(l)) => l.len(),
+                    Some(PyObj::Bytearray(b)) => b.len(),
+                    Some(PyObj::Deque { items, .. }) => items.len(),
+                    Some(PyObj::Dict(d)) => d.len(),
+                    Some(PyObj::Set(s)) | Some(PyObj::Frozenset(s)) => s.len(),
+                    _ => 0,
+                };
+                match c.kind {
+                    IterKind::ListReverse | IterKind::Reversed if c.pos <= len => c.pos,
+                    IterKind::ListReverse | IterKind::Reversed => 0,
+                    IterKind::List | IterKind::Tuple | IterKind::Bytearray => {
+                        len.saturating_sub(c.pos)
+                    }
+                    _ if len == c.size => c.left,
+                    _ => 0,
+                }
+            }
+            IterState::RangeIter { cur, stop, step } => {
+                let (distance, step) = if *step > 0 {
+                    (*stop as i128 - *cur as i128, *step as i128)
+                } else {
+                    (*cur as i128 - *stop as i128, -(*step as i128))
+                };
+                // `len(range)` of what is left, rounded up to whole steps.
+                ((distance.max(0) + step - 1) / step) as usize
+            }
+            IterState::BigRangeIter { .. } => return None,
+        };
+        Some(Value::Int(left as i64))
+    }
+
     /// Build an iterator object over `v`.
     pub fn make_iter(&mut self, v: &Value) -> Result<Value, String> {
         #[cfg(feature = "stdlib-ffi")]
         if let Some(id) = self.foreign_id(v) {
             return crate::ffi::make_iter(self, id);
         }
-        // A dict view snapshots its live elements at iterator creation.
+        if let Some(it) = self.live_iter(v, false) {
+            return Ok(it);
+        }
+        // A view of something other than a plain dict.
         if let Some(items) = self.view_items(v) {
             let kind = self.view_iter_kind(v);
             return Ok(self.new_iter_kind(items, kind));
@@ -12868,16 +13148,6 @@ impl PyHost {
             }
         }
         let state = match self.get(v) {
-            Some(PyObj::List(l)) => IterState::Seq {
-                items: l.clone(),
-                idx: 0,
-                kind: IterKind::List,
-            },
-            Some(PyObj::Tuple(l)) => IterState::Seq {
-                items: l.clone(),
-                idx: 0,
-                kind: IterKind::Tuple,
-            },
             // `time.struct_time` is a tuple subclass, so CPython hands back the
             // plain tuple iterator.
             Some(PyObj::StructTime { fields }) => IterState::Seq {
@@ -12900,15 +13170,7 @@ impl PyHost {
                     kind,
                 }
             }
-            Some(PyObj::Set(s)) | Some(PyObj::Frozenset(s)) => IterState::Seq {
-                items: self.set_ordered_values(v, s),
-                idx: 0,
-                kind: IterKind::Set,
-            },
-            Some(PyObj::Dict(d)) => IterState::DictKeys {
-                keys: d.values().map(|(k, _)| k.clone()).collect(),
-                idx: 0,
-            },
+
             Some(PyObj::Range { start, stop, step }) => IterState::RangeIter {
                 cur: *start,
                 stop: *stop,
@@ -12930,13 +13192,11 @@ impl PyHost {
             | Some(PyObj::CallIter { .. })
             | Some(PyObj::SeqIter { .. }) => return Ok(v.clone()),
             _ => {
-                // Everything else walks its elements through one snapshot cursor;
-                // the tag is what keeps `type(it).__name__` CPython's.
+                // Everything else walks its elements, computed here, through one
+                // cursor; the tag is what keeps `type(it).__name__` CPython's.
                 let kind = match self.get(v) {
                     Some(PyObj::Bytes(_)) => IterKind::Bytes,
-                    Some(PyObj::Bytearray(_)) => IterKind::Bytearray,
                     Some(PyObj::Memoryview { .. }) => IterKind::Memory,
-                    Some(PyObj::Deque { .. }) => IterKind::Deque,
                     _ => IterKind::Seq,
                 };
                 let items = self.iter_items(v)?;
@@ -12997,6 +13257,9 @@ impl PyHost {
             }
             return Ok(Some(self.norm_big(cur)));
         }
+        if matches!(self.get(it), Some(PyObj::Iter(IterState::Live(_)))) {
+            return self.live_next(it);
+        }
         let out = match self.get_mut(it) {
             Some(PyObj::Iter(IterState::Seq { items, idx, .. })) => {
                 if *idx < items.len() {
@@ -13007,15 +13270,7 @@ impl PyHost {
                     None
                 }
             }
-            Some(PyObj::Iter(IterState::DictKeys { keys, idx })) => {
-                if *idx < keys.len() {
-                    let v = keys[*idx].clone();
-                    *idx += 1;
-                    Some(v)
-                } else {
-                    None
-                }
-            }
+
             Some(PyObj::Iter(IterState::RangeIter { cur, stop, step })) => {
                 let go = if *step > 0 {
                     *cur < *stop
@@ -14045,7 +14300,8 @@ impl PyHost {
         // Every lazy iterator answers the iteration protocol as BOUND METHODS,
         // not only through `next(it)`: `threading` takes
         // `itertools.count().__next__` as its thread-name counter.
-        if matches!(name, "__next__" | "__iter__")
+        if (matches!(name, "__next__" | "__iter__")
+            || name == "__length_hint__" && crate::builtins::has_length_hint(&self.type_name(recv)))
             && matches!(
                 self.get(recv),
                 Some(PyObj::ItertoolsIter { .. })
@@ -14808,6 +15064,10 @@ impl PyHost {
                     func,
                 }))
             }
+            Some(PyObj::Func(fv)) if name == "__globals__" => {
+                let slot = fv.module;
+                Ok(self.module_dict(slot))
+            }
             Some(PyObj::Func(fv)) if name == "__closure__" => {
                 let fv = fv.clone();
                 let freevars = self.funcs[fv.def_id].freevars.clone();
@@ -15034,6 +15294,7 @@ impl PyHost {
                         let f = self.tb_filename.clone();
                         Ok(self.new_str(f))
                     }
+                    "__class__" => Ok(self.alloc(PyObj::Builtin("code".into()))),
                     "co_firstlineno" => Ok(Value::Int(lineno as i64)),
                     "co_flags" => Ok(Value::Int(0)),
                     "co_argcount" | "co_kwonlyargcount" | "co_posonlyargcount" | "co_nlocals"
@@ -15430,6 +15691,7 @@ impl PyHost {
                         name: fname,
                         lineno,
                     })),
+                    "__class__" => Ok(self.alloc(PyObj::Builtin("frame".into()))),
                     "f_trace" | "f_trace_lines" | "f_trace_opcodes" => Ok(Value::Undef),
                     "f_lasti" => Ok(Value::Int(-1)),
                     "f_locals" => Ok(self.new_dict(Default::default())),
@@ -20436,6 +20698,7 @@ fn call_frame(
         nonlocals_decl: NameSet::default(),
         locals_set,
         is_class_body: false,
+        class_ns: None,
         self_obj,
         owner,
         name,
@@ -21409,7 +21672,8 @@ impl PyHost {
     /// for the classes whose `__str__` reads attributes (the `OSError` family
     /// and the structured `UnicodeError`s), `BaseException.__str__` otherwise.
     pub fn exc_obj_message(&self, exc: &Value, class: &str, args: &[Value]) -> String {
-        if crate::builtins::is_oserror_class(class)
+        if self.foreign_exception_handle(exc).is_some()
+            || crate::builtins::is_oserror_class(class)
             || crate::excunicode::is_unicode_error_class(class)
         {
             return self.exc_str(exc, class, args);
@@ -21513,17 +21777,29 @@ impl PyHost {
     }
 }
 
-/// Run a class body function to populate its namespace, then register the class.
-/// `meta_name` is the explicit `metaclass=` (a user class name) if any;
-/// `class_kwargs` are the remaining class-header keywords forwarded to
-/// `__init_subclass__`.
+/// `STORE_NAME` in a class body whose namespace is the metaclass mapping `ns`:
+/// store through the mapping, and return what it now holds under the name, which
+/// a mapping may have replaced (`_EnumDict` stores the value of an `auto()`).
+pub fn class_ns_store(ns: &Value, name: &str, val: &Value) -> Result<Value, String> {
+    #[cfg(feature = "stdlib-ffi")]
+    if let Some(id) = foreign_id(ns) {
+        return crate::ffi::store_in_namespace(id, name, val);
+    }
+    let key = with_host(|h| h.new_str(name.to_string()));
+    call_method(ns, "__setitem__", vec![key.clone(), val.clone()], vec![])?;
+    // A mapping may keep the name to itself.
+    Ok(with_host(|h| h.get_item(ns, &key)).unwrap_or_else(|_| val.clone()))
+}
+
 /// Run a class-body function on a fresh class frame and return the namespace it
 /// binds (member/method names in definition order). Shared by the native
-/// `build_class` and the foreign-base (CPython metaclass) path.
+/// `build_class` and the foreign-base (CPython metaclass) path. `seed` is what
+/// the namespace starts with, `live` the mapping the metaclass prepared for it.
 fn run_class_body(
     name: &str,
     body_func: &Value,
     seed: &[(String, Value)],
+    live: Option<&Value>,
 ) -> Result<NameMap, String> {
     let fv = match with_host(|h| h.get(body_func).cloned()) {
         Some(PyObj::Func(fv)) => fv,
@@ -21544,6 +21820,16 @@ fn run_class_body(
             .cloned()
             .unwrap_or_else(|| h.new_str("builtins".to_string()))
     });
+    let _pin = gc::pin(live.cloned());
+    if let Some(ns) = live {
+        class_ns_store(ns, "__module__", &module_name)?;
+        let qualname = match def.qualname.as_str() {
+            "" => name,
+            q => q,
+        };
+        let qualname = with_host(|h| h.new_str(qualname.to_string()));
+        class_ns_store(ns, "__qualname__", &qualname)?;
+    }
     env.borrow_mut()
         .vars
         .insert("__module__".to_string(), module_name);
@@ -21557,6 +21843,7 @@ fn run_class_body(
             // read is a `NameError`, not `UnboundLocalError` — leave this empty.
             locals_set: Rc::new(HashSet::default()),
             is_class_body: true,
+            class_ns: live.cloned(),
             self_obj: None,
             owner: Some(name.to_string()),
             name: Rc::from(name),
@@ -21627,7 +21914,8 @@ pub fn build_class_foreign(
     body_func: &Value,
     kwds: Vec<(String, Value)>,
 ) -> Result<Value, String> {
-    let ns = run_class_body(name, body_func, &[])?;
+    let prepared = crate::ffi::prepare_foreign_class(name, &bases, &kwds)?;
+    let ns = run_class_body(name, body_func, &[], prepared.namespace.as_ref())?;
     let mut members: Vec<(String, Value)> = ns.into_iter().collect();
     // CPython class creation always provides `__module__`/`__qualname__` in the
     // namespace; some metaclasses (typing.NamedTuple) index them directly and
@@ -21637,10 +21925,20 @@ pub fn build_class_foreign(
         members.push(("__module__".to_string(), m));
     }
     if !members.iter().any(|(k, _)| k == "__qualname__") {
-        let q = with_host(|h| h.new_str(name.to_string()));
+        let q = with_host(|h| {
+            let qualname = match h.get(body_func) {
+                Some(PyObj::Func(fv)) => h.funcs[fv.def_id].qualname.clone(),
+                _ => String::new(),
+            };
+            h.new_str(if qualname.is_empty() {
+                name.to_string()
+            } else {
+                qualname
+            })
+        });
         members.push(("__qualname__".to_string(), q));
     }
-    let cls = crate::ffi::build_foreign_class(name, &bases, &members, &kwds)?;
+    let cls = crate::ffi::build_foreign_class(name, prepared, &members)?;
     with_host(|h| h.fill_foreign_class_cell(&cls, &members));
     Ok(cls)
 }
@@ -21833,7 +22131,8 @@ pub fn build_class(
         None => None,
     };
     let seed = prepared.as_ref().map_or_else(Vec::new, |p| p.1.clone());
-    let ns: NameMap = run_class_body(name, body_func, &seed)?;
+    let live = prepared.as_ref().map(|p| p.0.clone());
+    let ns: NameMap = run_class_body(name, body_func, &seed, live.as_ref())?;
     // `type_new` → `best_base`: a final builtin base is refused.
     if let Some(b) = bases.iter().find(|b| {
         crate::builtins::is_final_builtin_type(b)
@@ -21982,17 +22281,14 @@ fn metaclass_create(
 ) -> Result<Value, String> {
     let (name_v, bases_v) = class_header_values(name, bases);
     let meta_v = with_host(|h| h.alloc(PyObj::Class(meta.to_string())));
-    // A metaclass with a custom namespace (e.g. enum's `_EnumDict`) builds the
-    // class dict THROUGH it — replaying each body assignment via its
-    // `__setitem__` so its bookkeeping (member tracking) runs. A name the body
-    // left exactly as `__prepare__` seeded it is already in the mapping.
-    let ns_v = if let Some((prepared, seed)) = prepared {
+    // The body stored through a prepared namespace as it ran; what is left is
+    // what class creation itself adds (`__doc__`).
+    let ns_v = if let Some((prepared, _)) = prepared {
         for (k, v) in ns {
-            if seed.iter().any(|(sk, sv)| sk == k && sv == v) {
-                continue;
-            }
             let kv = with_host(|h| h.new_str(k.clone()));
-            call_method(&prepared, "__setitem__", vec![kv, v.clone()], vec![])?;
+            if !crate::builtins::contains_value(prepared.clone(), kv.clone())? {
+                call_method(&prepared, "__setitem__", vec![kv, v.clone()], vec![])?;
+            }
         }
         prepared
     } else {
@@ -22886,6 +23182,35 @@ impl PyHost {
         }
     }
 
+    /// The pythonrs frame `level` out from the innermost (1 is the innermost,
+    /// past the outermost it is that one), as `Logger.findCaller` reports a
+    /// caller: `(filename, line, scope)`, and the `traceback.print_stack` text
+    /// from the outermost frame down to it.
+    pub fn caller_frame(&self, level: usize) -> Option<((String, u32, String), String)> {
+        let mut stack: Vec<TbEntry> = self
+            .frames
+            .iter()
+            .map(|f| TbEntry::Frame(TbFrame::of(f)))
+            .collect();
+        inline_comprehension_frames(&mut stack);
+        let idx = stack.len().saturating_sub(level.max(1));
+        for entry in &mut stack {
+            // A running frame is shown without carets.
+            if let TbEntry::Frame(f) = entry {
+                f.span = Span::NONE;
+            }
+        }
+        let TbEntry::Frame(f) = stack.get(idx)? else {
+            return None;
+        };
+        let file = match &f.file {
+            Some(file) => file.to_string(),
+            None => self.module_filename(f.module),
+        };
+        let caller = (file, f.line, f.name.to_string());
+        Some((caller, self.render_frames(&stack[..=idx])))
+    }
+
     /// The `File "…", line N, in scope` lines (plus source and carets) for
     /// `frames`, outermost-first — CPython's `StackSummary.format`.
     fn render_frames(&self, frames: &[TbEntry]) -> String {
@@ -23016,7 +23341,7 @@ impl PyHost {
 
     /// The ffi handle of the CPython exception `v` is paired with, when CPython
     /// raised it (rather than it being a pythonrs exception that crossed).
-    fn cpython_raised_handle(&self, v: &Value) -> Option<u32> {
+    pub fn cpython_raised_handle(&self, v: &Value) -> Option<u32> {
         let Value::Obj(id) = v else {
             return None;
         };
@@ -23450,6 +23775,7 @@ fn make_gen_kind(
         nonlocals_decl: NameSet::default(),
         locals_set: Rc::new(locals.into_iter().collect()),
         is_class_body: false,
+        class_ns: None,
         self_obj: self_val,
         owner: owner.clone(),
         // A traceback names the frame by its code name (`g`, `<genexpr>`), the
@@ -23552,8 +23878,45 @@ fn gen_suspend(v: Value, awaiting: bool) -> Result<Value, String> {
         // A `.throw()`/`.close()` queued an exception to raise at this yield point.
         // `raise_value` sets `h.exc` and returns the abort string; propagate it as
         // an error so the body's own `try/except` can catch it.
-        Resumed::Throw(exc) => Err(raise_value(&exc).unwrap_or_else(|e| e)),
+        Resumed::Throw(exc) => Err(raise_thrown(&exc)),
     }
+}
+
+/// Raise an exception thrown into a generator at the point it is suspended:
+/// the trace it already had goes on from there.
+fn raise_thrown(exc: &Value) -> String {
+    let line = raise_value(exc).unwrap_or_else(|e| e);
+    with_host(|h| h.continue_traceback(exc, false));
+    line
+}
+
+/// The `operator` function of a `binop` tag.
+#[cfg(feature = "stdlib-ffi")]
+fn operator_function(tag: i64) -> Option<&'static str> {
+    Some(match tag {
+        binop::DIV => "truediv",
+        binop::FLOORDIV => "floordiv",
+        binop::MOD => "mod",
+        binop::POW => "pow",
+        binop::MATMUL => "matmul",
+        binop::BITAND => "and_",
+        binop::BITOR => "or_",
+        binop::BITXOR => "xor",
+        binop::SHL => "lshift",
+        binop::SHR => "rshift",
+        _ => return None,
+    })
+}
+
+/// `a <op> b` where either is a CPython object: CPython runs it, with no host
+/// borrow held, so an operator written in pythonrs (or a mixin that calls one:
+/// `Set.__and__` on a pythonrs subclass) can re-enter. `None` for two native
+/// operands.
+#[cfg(feature = "stdlib-ffi")]
+pub fn foreign_binop(tag: i64, a: &Value, b: &Value) -> Option<Result<Value, String>> {
+    let foreign = with_host(|h| h.foreign_id(a).is_some() || h.foreign_id(b).is_some());
+    let func = operator_function(tag).filter(|_| foreign)?;
+    Some(crate::ffi::binary_op_cb(func, a, b))
 }
 
 /// How a suspended generator was resumed: a `.send()` value or an exception
@@ -23865,7 +24228,7 @@ pub fn gen_throw(gen: &Value, exc: Value) -> Result<Option<Value>, String> {
         reject_finished_coroutine(id)?;
     }
     if !started || done {
-        return Err(raise_value(&exc).unwrap_or_else(|e| e));
+        return Err(raise_thrown(&exc));
     }
     with_host(|h| h.generators[id as usize].pending_throw = Some(exc));
     gen_resume(gen, Value::Undef)

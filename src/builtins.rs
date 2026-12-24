@@ -295,7 +295,15 @@ fn b_getglobal(vm: &mut VM, _: u8) -> Value {
 fn b_setlocal(vm: &mut VM, _: u8) -> Value {
     let val = vm.pop();
     let key = vm.pop();
-    with_host(|h| h.set_name(&sref(&key), val.clone()));
+    let name = sref(&key);
+    let stored = match with_host(|h| h.class_namespace()) {
+        None => val.clone(),
+        Some(ns) => match host::class_ns_store(&ns, &name, &val) {
+            Ok(v) => v,
+            Err(e) => return abort(vm, e),
+        },
+    };
+    with_host(|h| h.set_name(&name, stored));
     val
 }
 
@@ -320,6 +328,12 @@ fn b_declare_nonlocal(vm: &mut VM, _: u8) -> Value {
 
 fn b_delname(vm: &mut VM, _: u8) -> Value {
     let name = sval(&vm.pop());
+    if let Some(ns) = with_host(|h| h.class_namespace()) {
+        let key = with_host(|h| h.new_str(name.clone()));
+        if let Err(e) = host::call_method(&ns, "__delitem__", vec![key], vec![]) {
+            return abort(vm, e);
+        }
+    }
     match with_host(|h| h.del_name(&name)) {
         Ok(()) => Value::Undef,
         Err(e) => abort(vm, e),
@@ -1882,7 +1896,7 @@ fn mapping_pairs(v: &Value) -> Result<Option<Vec<(Value, Value)>>, String> {
     for k in host::iter_vec(&keys)? {
         let val = match kind {
             Kind::Native => host::call_method(v, "__getitem__", vec![k.clone()], vec![])?,
-            _ => with_host(|h| h.get_item(v, &k))?,
+            _ => getitem_value(v.clone(), k.clone())?,
         };
         out.push((k, val));
     }
@@ -2504,6 +2518,26 @@ fn b_getiter(vm: &mut VM, _: u8) -> Value {
     }
     let r = with_host(|h| h.make_iter(&v));
     finish(vm, r)
+}
+
+/// `it.__length_hint__()` of a native iterator, `NotImplemented` when it cannot
+/// say.
+pub fn iterator_length_hint(it: &Value) -> Result<Value, String> {
+    if let Some(n) = with_host(|h| h.iter_length_hint(it)) {
+        return Ok(n);
+    }
+    let not_implemented = || with_host(|h| h.alloc(PyObj::NotImplemented));
+    // `iter_len` of the `__getitem__` iterator: the object's length less the
+    // items taken, for an object that has one.
+    match with_host(|h| h.get(it).cloned()) {
+        Some(PyObj::SeqIter { done: true, .. }) => Ok(Value::Int(0)),
+        Some(PyObj::SeqIter { obj, idx, .. })
+            if with_host(|h| is_instance_with(h, &obj, "__len__")) =>
+        {
+            Ok(Value::Int((py_len(&obj)? as i64 - idx).max(0)))
+        }
+        _ => Ok(not_implemented()),
+    }
 }
 
 /// Turn an already-obtained iterable (e.g. the result of a metaclass `__iter__`)
@@ -3501,6 +3535,12 @@ fn b_binop(vm: &mut VM, _: u8) -> Value {
     if let Some(res) = view_setop_for_tag(tag).and_then(|op| dictview_setop(op, &a, &b)) {
         return finish(vm, res);
     }
+    #[cfg(feature = "stdlib-ffi")]
+    if tag != host::binop::MOD || !with_host(|h| matches!(h.get(&a), Some(PyObj::Str(_)))) {
+        if let Some(res) = host::foreign_binop(tag, &a, &b) {
+            return finish(vm, res);
+        }
+    }
     // `str % args`: pre-resolve any instance / instance-bearing container's
     // dispatched str()/repr()/ascii() OUTSIDE the host borrow (the host `%`
     // formatter runs inside the borrow and cannot call back into __str__/__repr__),
@@ -3659,6 +3699,10 @@ fn inplace_binary_inner(tag: i64, a: &Value, b: &Value) -> Result<Value, String>
         if let Some(b2) = host::align_operand(a, b)? {
             return with_host(|h| h.binop(btag, a, &b2));
         }
+    }
+    #[cfg(feature = "stdlib-ffi")]
+    if let Some(res) = host::foreign_binop(btag, a, b) {
+        return res;
     }
     with_host(|h| h.binop(btag, a, b))
 }
@@ -3923,6 +3967,13 @@ fn b_inplace(vm: &mut VM, _: u8) -> Value {
                 }
                 r => return finish(vm, r),
             }
+        }
+    }
+    // A CPython object answers through its own type's slots.
+    #[cfg(feature = "stdlib-ffi")]
+    if with_host(|h| matches!(h.get(&a), Some(PyObj::Foreign(_)))) {
+        if let Some(func) = iop_dunder(tag).map(|d| d.trim_matches('_')) {
+            return finish(vm, crate::ffi::binary_op_cb(func, &a, &b));
         }
     }
     // 2. Mutable built-in in-place fast path (identity preserved).
@@ -7885,8 +7936,6 @@ fn call_named_builtin(
             // iterator types; `range` reuses `range_iterator`; every other
             // sequence gets the generic `reversed` object.
             let kind = with_host(|h| match h.get(&v) {
-                Some(PyObj::List(_)) => IterKind::ListReverse,
-                Some(PyObj::Dict(_)) => IterKind::DictReverseKey,
                 Some(PyObj::DictView { .. }) => h.view_iter_kind(&v).reversed(),
                 Some(PyObj::Range { .. }) => IterKind::Range,
                 Some(PyObj::BigRange { .. }) => IterKind::LongRange,
@@ -7895,6 +7944,9 @@ fn call_named_builtin(
             // `reversed` requires a known-length sequence (never infinite), so a
             // materialize-then-reverse is still lazy in the observable sense: the
             // result is a one-shot iterator (`next()` works, exhausts once).
+            if let Some(it) = with_host(|h| h.live_iter(&v, true)) {
+                return Ok(it);
+            }
             let mut items = host::iter_vec(&v)?;
             items.reverse();
             Ok(with_host(|h| h.new_iter_kind(items, kind)))
@@ -11394,13 +11446,8 @@ fn construct_dict(args: &[Value], kwargs: &[(String, Value)]) -> Result<Value, S
             // `d[k] = mapping[k]` via the subscript protocol (`__getitem__`), so a
             // native user `Mapping` (ChainMap) resolves through its own method,
             // not the host's builtin-container `get_item`.
-            let is_native = with_host(|h| matches!(h.get(v), Some(PyObj::Instance(_))));
             for k in host::iter_vec(&keys)? {
-                let val = if is_native {
-                    host::call_method(v, "__getitem__", vec![k.clone()], vec![])?
-                } else {
-                    with_host(|h| h.get_item(v, &k))?
-                };
+                let val = getitem_value(v.clone(), k.clone())?;
                 let key = with_host(|h| h.to_key(&k))?;
                 host::dict_put(&mut d, key, k, val);
             }
@@ -16688,6 +16735,12 @@ const ITER_PROTOCOL_TYPES: &[&str] = &[
 /// A lazy iterator type: one of [`ITER_PROTOCOL_TYPES`], an `itertools` type, or
 /// a builtin container's own iterator (`list_iterator`, `dict_keyiterator`,
 /// `list_reverseiterator`, …).
+/// The iterator types with a `__length_hint__`.
+pub fn has_length_hint(t: &str) -> bool {
+    t.ends_with("iterator") && !matches!(t, "callable_iterator" | "memory_iterator")
+        || t == "reversed"
+}
+
 fn is_iter_protocol_type(t: &str) -> bool {
     t.starts_with("itertools.") || t.ends_with("iterator") || ITER_PROTOCOL_TYPES.contains(&t)
 }
@@ -16835,7 +16888,12 @@ fn own_dir_names(typename: &str) -> Vec<&'static str> {
             "empty",
             "full",
         ]),
-        t if is_iter_protocol_type(t) => out.extend_from_slice(&["__next__", "__iter__"]),
+        t if is_iter_protocol_type(t) => {
+            out.extend_from_slice(&["__next__", "__iter__"]);
+            if has_length_hint(t) {
+                out.push("__length_hint__");
+            }
+        }
         t if is_exception_class(t) => {
             out.extend_from_slice(&["with_traceback", "add_note", "__setstate__", "__dict__"]);
             // The data descriptors every type in the MRO defines (`args`,
@@ -17046,7 +17104,10 @@ pub fn type_has_method(typename: &str, name: &str) -> bool {
         // Every lazy iterator answers the iterator protocol as bound methods.
         // `threading` takes `itertools.count().__next__` as its name counter, and
         // reaching `__next__` only through `next(it)` was not enough.
-        _ if is_iter_protocol_type(typename) => return matches!(name, "__next__" | "__iter__"),
+        _ if is_iter_protocol_type(typename) => {
+            return matches!(name, "__next__" | "__iter__")
+                || name == "__length_hint__" && has_length_hint(typename)
+        }
         "coroutine" => return GENERATOR_METHODS.contains(&name) || name == "__await__",
         "async_generator" => {
             return matches!(
@@ -19340,6 +19401,7 @@ pub fn call_type_method(
             return Ok(Value::Undef);
         }
         "__iter__" => return with_host(|h| h.make_iter(recv)),
+        "__length_hint__" => return iterator_length_hint(recv),
         // `it.__next__()` on a native iterator is `next(it)`: advance, or raise
         // StopIteration at exhaustion.
         "__next__" => {
@@ -21282,7 +21344,7 @@ fn format_map_get(mapping: &Value, key: &str) -> Result<Value, String> {
             }
         }
     }
-    with_host(|h| h.get_item(mapping, &keyv))
+    getitem_value(mapping.clone(), keyv)
 }
 
 /// Shared automatic/manual field-numbering state for one `str.format` call.
