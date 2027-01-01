@@ -184,10 +184,9 @@ set below plus the vendored `pylib/` tree.
   `range`/`complex`/`collections.deque`/`frozenset` do too (`json.dumps({…})`,
   `functools.reduce(f, range(…))`, `"".join(list)`, `sorted(list, key=f)` all
   byte-identical to `python3`). An in-place stdlib mutator (`heapq.heapify`,
-  `random.shuffle`, `struct.pack_into`) now **writes its mutation back** into the
-  pythonrs object — by-value marshaling copies the argument, so the bridge re-reads
-  the (mutated) CPython object and overwrites the heap slot in place (aliases see it
-  too). Write-back marshals by value only; it never allocates a `Foreign` handle.
+  `random.shuffle`, `struct.pack_into`) changes the pythonrs object too: a container
+  crosses as a copy, and `src/ffi/shared.rs` pairs the two copies and carries a change
+  on either side to the other when a call returns and when a callback starts and ends.
 - **Known bridge limits:** the side-table is bounded for the value-marshaled path
   (`heapq.heapify`/`json.dumps`/`reduce` in a 2000-iteration loop add only the
   one-time module handle, never one-per-iter). It is **not** reclaimed for stdlib
@@ -551,8 +550,8 @@ kinds + guards), `for/else`/`while/else`, `try/except/else/finally` ordering all
       `return X` is captured into the generator's `ret_value`; `StopIteration.value`
       exposes it, `next()`/`send()`/`__next__` raise `StopIteration(value)` on
       exhaustion, and `yield from` lowers to the new `GENRET` op so the expression
-      evaluates to the sub-generator's return value. (Sent-value forwarding through
-      `yield from` still not plumbed.)
+      evaluates to the sub-generator's return value. `send`, `throw` and `close` are
+      forwarded to the sub-iterator.
 - [x] **`async`/`await`/`asyncio` on a native fusevm event loop** — FIXED: `async def`
       returns a real coroutine object (body does not run on call), backed by the
       generator/`corosensei` infra with each `await` a suspension point. `await` drives
@@ -569,8 +568,11 @@ kinds + guards), `for/else`/`while/else`, `try/except/else/finally` ordering all
       (`async with lock`, producer/consumer `Queue`, `Event.wait`/`set`). Async generators
       (`async def` with `yield` → `async_generator` with `__aiter__`/`__anext__`, driving
       awaits to the loop between yields) power `async for`/comprehensions over real async
-      generators. **Still pending:** task cancellation injection, bounded-`Queue`
-      back-pressure, `wait` timeout/`return_when`, async-gen `asend`/`athrow`/`aclose`.
+      generators, with `asend`/`athrow`/`aclose`. `Task.cancel` throws `CancelledError`
+      into the coroutine at its `await`, a bounded `Queue` blocks `put` while full, and
+      `wait` takes `timeout`/`return_when`. The bridged `python` binary imports CPython's
+      own `asyncio` instead; this loop serves the `--no-default-features` build and
+      embedders.
 - [x] **Bare `raise` re-raise** — FIXED: the except handler now keeps the caught
       exception as the "currently handled" one (`h.exc`) while its body runs, so a
       bare `raise` re-raises it (caught by an outer handler); it is cleared when the

@@ -33,7 +33,7 @@ delegates to CPython.
    stdlib-ffi = ["dep:pyo3"]
    ```
    A bare `cargo build`/`test`/`clippy` links libpython and imports the real stdlib with
-   no extra env on any CPython 3.9–3.14 (`PYO3_PYTHON` is needed only when `python3` on
+   no extra env on any CPython 3.9 or newer (`PYO3_PYTHON` is needed only when `python3` on
    `PATH` is pythonrs itself, which pyo3 cannot use). A pyo3-free/libpython-free build
    uses `cargo build --no-default-features`.
 
@@ -51,12 +51,14 @@ delegates to CPython.
      directions for int/float/bool/None/str/bytes/list/tuple/dict/set, plus (in) a
      bytearray→CPython `bytearray`, range, complex, `collections.deque`, and
      frozenset. By handle (`PyObj::Foreign`) for everything else (compiled regex,
-     datetime, socket, file, …). **In-place mutation write-back:** after a call, a
-     by-value mutable-container argument (`list`/`bytearray`/`deque`) is re-read from
-     its CPython object and the pythonrs heap slot is overwritten in place, so
-     in-place stdlib mutators (`heapq.heapify`, `random.shuffle`, `struct.pack_into`)
-     reflect back and aliases observe them. Write-back marshals by value only (never
-     allocates a `Foreign`), so it does not grow the side-table.
+     datetime, socket, file, …). **Shared containers** (`src/ffi/shared.rs`): a
+     `list`/`dict`/`set`/`bytearray`/`deque` crosses as a copy, and the two copies are
+     paired for the call, or for as long as CPython holds its one (a queued work item,
+     a `partial`). Whichever side changed is copied to the other when a CPython call
+     returns and when a callback starts and ends, so in-place stdlib mutators
+     (`heapq.heapify`, `random.shuffle`, `struct.pack_into`) and callbacks that fill a
+     container they were passed (`executor.submit(worker, results)`) act on one
+     object. Elements that stayed keep their identity.
    - **Handle lifetime (known limit):** the side-table is bounded for the
      value-marshaled path but *not* reclaimed for stdlib calls that return a live
      CPython object (`re.match` results, datetime, files) — each takes a permanent
@@ -88,8 +90,8 @@ delegates to CPython.
    string,itertools,functools,statistics,textwrap}.rs` are gone (as are the earlier
    `re/datetime/heapq/bisect`), along with their `import_module`/`call_builtin_function`/
    `is_builtin_function` wiring. What remains under `src/stdlib/` is the genuinely-native
-   set the bridge does not serve: `binascii codecs pyast pycsv pyhash pyimp pyio pyopcode
-   pyre pyreflag pysignal pystruct pythread pytokenize`. `sys` stays wholly native (its `argv`/`exit`/
+   set the bridge does not serve: `binascii codecs pyast pyasyncio pycsv pyhash pyimp pyio
+   pyopcode pyposix pyre pyreflag pysignal pystruct pysubprocess pythread pytokenize`. `sys` stays wholly native (its `argv`/`exit`/
    `stdout` are fusevm-runtime objects, deliberately never deferred), while `math`,
    `collections`, `functools`, and `contextlib` resolve their native arms first and
    defer to CPython only on a miss (`module_ffi_fallback`, `src/host.rs`).

@@ -3068,10 +3068,10 @@ written.
   `async for x in ag()` and `[x async for x in ag()]` over a real async generator
   both work (byte-verified). The `await`-vs-`yield` distinction rides an
   `awaiting` flag on the generator cell.
-  **Not yet:** task cancellation propagation (`Task.cancel` settles the future but
-  does not inject `CancelledError` into a suspended coroutine); bounded-`Queue`
-  put back-pressure (put is always accepted); `wait`'s `timeout`/`return_when`
-  variants; async-generator `asend`/`athrow`/`aclose`.
+  `asend`/`athrow`/`aclose` drive it directly.
+- **Cancellation, bounded queues and `wait`'s options.** `Task.cancel` throws
+  `CancelledError` into the coroutine at its `await`, `Queue(maxsize=n).put` waits
+  while the queue is full, and `asyncio.wait` takes `timeout` and `return_when`.
 
 ## Partial / simplified semantics
 

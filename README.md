@@ -196,6 +196,7 @@ binary are never limited.
 Arbitrary-precision integers, real closures, classes with inheritance, operator
 dunders, generators (`yield` / `yield from` / lazy generator expressions, backed
 by stackful `corosensei` coroutines), `match`/`case` structural pattern matching,
+PEP 695/696 type parameters (`def f[T]`, `class C[T: int = bool]`, `type X[*Ts, **P]`),
 own-scope comprehensions (list/dict/set) and proper `nonlocal`, f-strings,
 exceptions (`except A, B:` included), and full call-site and literal `*` / `**`
 unpacking. The `PyHost` heap implements the `str` / `list` / `dict` / `tuple` /
@@ -292,6 +293,11 @@ The `import` path resolves a module from native inline arms first, then:
 |---|---|---|
 | **Native (CPython-free)** | `cargo build --no-default-features` | The vendored `pylib/*.py`, compiled on pythonrs and run on fusevm. No pyo3, no libpython — CPython is not in the dependency graph. This is the shipping target (`brew install pythonrs` lays `pylib/` beside the binary). |
 | **Bridged (drop-in)** | `cargo build` | The real CPython stdlib over an embedded libpython (pyo3, the `stdlib-ffi` feature). Kept primary while the native build's C-accelerator floor (`posix`/`_io`/`_sre`/…) is completed. |
+
+The bridged build runs CPython's own `asyncio` over pythonrs coroutines, and its
+worker threads run pythonrs functions on the program's heap under the GIL. The native
+build has its own event loop (`src/async_rt.rs`), and a thread started there runs its
+target to completion before `start()` returns.
 
 In the native build a module is looked up on `sys.path` first (so the script's
 directory and anything the program inserts shadow the stdlib, as in CPython), then
