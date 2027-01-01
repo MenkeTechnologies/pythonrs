@@ -1,0 +1,120 @@
+#== named_targets
+srcs = ['lambda: x := 1', 'x[lambda: y := 1]', 'f(lambda: y := 1)', 'while a.b := 1: pass', 'x[a.b := 1]', '(a.b := 1)', 'assert x := 1',
+ 'assert a.b := 1', 'def f(): return x := 1', 'del x := 1', 'x = y := 1', 'f(a.b := 1)', '[a[0] := 1]', '(x := 1)', 'f(x := 1)', 'x[y := 1]', 'x[y:=1, z:=2]',
+ '__debug__ = 1', 'def f(__debug__): pass', 'del __debug__', 'f(__debug__=1)', 'import a as __debug__', 'for __debug__ in x: pass',
+ 'x = (yield) = 1', 'lambda __debug__: 1', 'class __debug__: pass', 'def __debug__(): pass', '(__debug__ := 1)', 'with a as __debug__: pass',
+ 'x.__debug__ = 1', 'from a import __debug__', '__debug__ += 1', '__debug__: int', 'global __debug__', 'try: pass\nexcept E as __debug__: pass',
+ 'match 1:\n  case __debug__: pass', 'x.__debug__', 'del x.__debug__', '[__debug__ for __debug__ in x]', 'def f(*__debug__): pass',
+ 'class A(__debug__=1): pass', 'type __debug__ = int', 'def f[__debug__](): pass', 'import __debug__',
+ '[x for __debug__ in y]', '[f(__debug__=1) for x in y]', '[x for x in y for __debug__.a in z]', '[lambda __debug__: 1 for x in y]',
+ 'lambda: [x for __debug__ in y]', 'lambda: lambda: a.b(__debug__=3)', '[x for x in y if (x:=1)]', 'lambda: (yield)']
+for s in srcs:
+    try: compile(s, 's', 'exec')
+    except SyntaxError as e: print(repr(s), e.msg, e.lineno, e.offset, e.end_lineno, e.end_offset)
+    else: print(repr(s), 'compiles')
+#-- expected
+'lambda: x := 1' cannot use assignment expressions with lambda 1 1 1 10
+'x[lambda: y := 1]' cannot use assignment expressions with lambda 1 3 1 12
+'f(lambda: y := 1)' invalid syntax 1 13 1 15
+'while a.b := 1: pass' cannot use assignment expressions with attribute 1 7 1 10
+'x[a.b := 1]' cannot use assignment expressions with attribute 1 3 1 6
+'(a.b := 1)' cannot use assignment expressions with attribute 1 2 1 5
+'assert x := 1' cannot use named expression without parentheses here 1 8 1 14
+'assert a.b := 1' cannot use named expression without parentheses here 1 8 1 16
+'def f(): return x := 1' invalid syntax 1 19 1 21
+'del x := 1' invalid syntax 1 7 1 9
+'x = y := 1' invalid syntax 1 7 1 9
+'f(a.b := 1)' invalid syntax 1 7 1 9
+'[a[0] := 1]' cannot use assignment expressions with subscript 1 2 1 6
+'(x := 1)' compiles
+'f(x := 1)' compiles
+'x[y := 1]' compiles
+'x[y:=1, z:=2]' compiles
+'__debug__ = 1' cannot assign to __debug__ 1 1 1 10
+'def f(__debug__): pass' cannot assign to __debug__ 1 7 1 16
+'del __debug__' cannot delete __debug__ 1 5 1 14
+'f(__debug__=1)' cannot assign to __debug__ 1 3 1 14
+'import a as __debug__' cannot assign to __debug__ 1 8 1 22
+'for __debug__ in x: pass' cannot assign to __debug__ 1 5 1 14
+'x = (yield) = 1' cannot assign to yield expression 1 6 1 11
+'lambda __debug__: 1' cannot assign to __debug__ 1 8 1 17
+'class __debug__: pass' cannot assign to __debug__ 1 1 1 22
+'def __debug__(): pass' cannot assign to __debug__ 1 1 1 22
+'(__debug__ := 1)' cannot assign to __debug__ 1 2 1 11
+'with a as __debug__: pass' cannot assign to __debug__ 1 11 1 20
+'x.__debug__ = 1' cannot assign to __debug__ 1 1 1 12
+'from a import __debug__' cannot assign to __debug__ 1 15 1 24
+'__debug__ += 1' cannot assign to __debug__ 1 1 1 10
+'__debug__: int' cannot assign to __debug__ 1 1 1 10
+'global __debug__' compiles
+'try: pass\nexcept E as __debug__: pass' cannot assign to __debug__ 2 1 2 28
+'match 1:\n  case __debug__: pass' cannot assign to __debug__ 2 8 2 17
+'x.__debug__' compiles
+'del x.__debug__' cannot delete __debug__ 1 5 1 16
+'[__debug__ for __debug__ in x]' cannot assign to __debug__ 1 16 1 25
+'def f(*__debug__): pass' cannot assign to __debug__ 1 8 1 17
+'class A(__debug__=1): pass' cannot assign to __debug__ 1 9 1 20
+'type __debug__ = int' cannot assign to __debug__ 1 6 1 15
+'def f[__debug__](): pass' cannot assign to __debug__ 1 7 1 16
+'import __debug__' cannot assign to __debug__ 1 8 1 17
+'[x for __debug__ in y]' cannot assign to __debug__ 1 8 1 17
+'[f(__debug__=1) for x in y]' cannot assign to __debug__ 1 4 1 15
+'[x for x in y for __debug__.a in z]' compiles
+'[lambda __debug__: 1 for x in y]' cannot assign to __debug__ 1 9 1 18
+'lambda: [x for __debug__ in y]' cannot assign to __debug__ 1 16 1 25
+'lambda: lambda: a.b(__debug__=3)' cannot assign to __debug__ 1 21 1 32
+'[x for x in y if (x:=1)]' assignment expression cannot rebind comprehension iteration variable 'x' 1 19 1 20
+'lambda: (yield)' compiles
+--err--
+rc=0
+#== debug_bindings
+for s in ['[x for __debug__ in y]','[f(__debug__=1) for x in y]','(x for x in y if f(__debug__=2))','{x:1 for x,__debug__ in y}','[x for x in y for __debug__.a in z]','[x for x in y for a.__debug__ in z]','[lambda __debug__: 1 for x in y]','lambda: [x for __debug__ in y]','def f():\n  [x for __debug__ in y]','f(__debug__=1)','[[a for __debug__ in y] for x in y]','lambda: f(__debug__=1)','lambda: lambda: a.b(__debug__=3)','[x for x in y if (lambda: f(__debug__=1))]','lambda: (yield)','[x for x in y if (x:=1)]']:
+    try: compile(s,'s','exec'); print(s,'ok')
+    except SyntaxError as e: print(repr(s), e.msg, e.lineno,e.offset,e.end_lineno,e.end_offset)
+#-- expected
+'[x for __debug__ in y]' cannot assign to __debug__ 1 8 1 17
+'[f(__debug__=1) for x in y]' cannot assign to __debug__ 1 4 1 15
+'(x for x in y if f(__debug__=2))' cannot assign to __debug__ 1 20 1 31
+'{x:1 for x,__debug__ in y}' cannot assign to __debug__ 1 12 1 21
+[x for x in y for __debug__.a in z] ok
+'[x for x in y for a.__debug__ in z]' cannot assign to __debug__ 1 19 1 30
+'[lambda __debug__: 1 for x in y]' cannot assign to __debug__ 1 9 1 18
+'lambda: [x for __debug__ in y]' cannot assign to __debug__ 1 16 1 25
+'def f():\n  [x for __debug__ in y]' cannot assign to __debug__ 2 10 2 19
+'f(__debug__=1)' cannot assign to __debug__ 1 3 1 14
+'[[a for __debug__ in y] for x in y]' cannot assign to __debug__ 1 9 1 18
+'lambda: f(__debug__=1)' cannot assign to __debug__ 1 11 1 22
+'lambda: lambda: a.b(__debug__=3)' cannot assign to __debug__ 1 21 1 32
+'[x for x in y if (lambda: f(__debug__=1))]' cannot assign to __debug__ 1 29 1 40
+lambda: (yield) ok
+'[x for x in y if (x:=1)]' assignment expression cannot rebind comprehension iteration variable 'x' 1 19 1 20
+--err--
+rc=0
+#== lambda_walrus
+lambda: x := 1
+#-- expected
+--err--
+  File "DIR/lambda_walrus.py", line 1
+    lambda: x := 1
+    ^^^^^^^^^
+SyntaxError: cannot use assignment expressions with lambda
+rc=1
+#== debug_assign
+__debug__ = 1
+#-- expected
+--err--
+  File "DIR/debug_assign.py", line 1
+    __debug__ = 1
+    ^^^^^^^^^
+SyntaxError: cannot assign to __debug__
+rc=1
+#== debug_except
+try: pass
+except E as __debug__: pass
+#-- expected
+--err--
+  File "DIR/debug_except.py", line 2
+    except E as __debug__: pass
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+SyntaxError: cannot assign to __debug__
+rc=1

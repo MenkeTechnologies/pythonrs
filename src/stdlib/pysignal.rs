@@ -65,7 +65,7 @@ pub fn call(h: &mut PyHost, name: &str, args: &[Value]) -> Option<Result<Value, 
         "valid_signals" => {
             let mut items = crate::host::SetMap::default();
             for (_, n) in SIGNALS {
-                items.insert(crate::host::PKey::Int(*n as i64), Value::Int(*n as i64));
+                items.add(crate::host::PKey::Int(*n as i64), Value::Int(*n as i64));
             }
             Ok(h.new_set(items))
         }

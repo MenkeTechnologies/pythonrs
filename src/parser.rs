@@ -692,24 +692,8 @@ struct Parser {
     without_invalid: bool,
 }
 
-/// Wrap a caret-bearing expression with its source span. `anchor_start ==
-/// anchor_end` means no sub-anchor (the whole span renders `^`); otherwise
-/// `[anchor_start, anchor_end)` is the operator/bracket region (`^`) and the
-/// rest of the span renders `~` — CPython's `~^~` / `~~~^^^` traceback carets.
-fn spanned(e: Expr, line: u32, start: u32, end: u32, anchor_start: u32, anchor_end: u32) -> Expr {
-    Expr::Spanned(
-        Box::new(e),
-        Span {
-            line,
-            end_line: line,
-            start,
-            end,
-            anchor_start,
-            anchor_end,
-            suppress: false,
-        },
-    )
-}
+/// A (line, column) in the source.
+type Pos = (u32, u32);
 
 /// PEP 646: the annotation `*inner` — the one value the star unpacks to,
 /// `(*inner,)[0]`.
@@ -813,14 +797,34 @@ impl Parser {
     fn col(&self) -> u32 {
         self.toks[self.pos].col
     }
-    /// End column (exclusive) of the current token.
-    fn cur_end_col(&self) -> u32 {
-        self.toks[self.pos].end_col
+    /// Where the just-consumed token ends — the end of the expression whose last
+    /// token it is.
+    fn prev_end(&self) -> Pos {
+        let prev = &self.toks[self.pos.saturating_sub(1)];
+        (prev.end_line, prev.end_col)
     }
-    /// End column (exclusive) of the just-consumed token — the end of the
-    /// expression whose last token sits at `pos - 1`.
-    fn prev_end_col(&self) -> u32 {
-        self.toks[self.pos.saturating_sub(1)].end_col
+    /// Wrap a caret-bearing expression that starts at `start` and ends with the
+    /// last token read in its source span. `anchor` is the operator or bracket
+    /// region: it renders `^` and the rest of the span `~` — CPython's `~^~` /
+    /// `~~~^^^` traceback carets; without one the whole span renders `^`.
+    fn spanned(&self, e: Expr, start: Pos, anchor: Option<(Pos, Pos)>) -> Expr {
+        let (end_line, end) = self.prev_end();
+        let ((anchor_line, anchor_start), (anchor_end_line, anchor_end)) =
+            anchor.unwrap_or_default();
+        Expr::Spanned(
+            Box::new(e),
+            Span {
+                line: start.0,
+                end_line,
+                start: start.1,
+                end,
+                anchor_line,
+                anchor_start,
+                anchor_end_line,
+                anchor_end,
+                suppress: false,
+            },
+        )
     }
     /// The (line, column) CPython's AST gives the expression spanning tokens
     /// `[first, end)`: its first token's, unless the expression is one
@@ -863,14 +867,8 @@ impl Parser {
             anchor_end += 1;
         }
         let e = Expr::BinOp(op, Box::new(left), Box::new(right));
-        Ok(spanned(
-            e,
-            sl,
-            sc,
-            self.prev_end_col(),
-            op_tok.col,
-            anchor_end,
-        ))
+        let anchor = ((op_tok.line, op_tok.col), (op_tok.line, anchor_end));
+        Ok(self.spanned(e, (sl, sc), Some(anchor)))
     }
 
     fn advance(&mut self) -> Tok {
@@ -1027,7 +1025,7 @@ impl Parser {
     /// that extent for the compiler's errors about it.
     fn spanned_stmt(&self, kind: StmtKind, line: u32, start: usize) -> Stmt {
         let mut stmt = Stmt::new(kind, line);
-        stmt.span = Some(self.token_span(start, self.pos - 1));
+        stmt.span = Some(self.token_span(start, self.last_real_token()));
         stmt
     }
 
@@ -1066,40 +1064,14 @@ impl Parser {
             Tok::Newline | Tok::Eof | Tok::Indent | Tok::Dedent => b.col + 1,
             _ => b.end_col,
         };
-        (a.line, a.col + 1, b.line, end + 1)
-    }
-
-    /// Wrap a `yield` / `yield from` / `await` that starts at token `start`
-    /// and ends at the last token read in its source span, which is where the
-    /// compiler and the symbol table report one in the wrong place. The span
-    /// may cover several lines: it locates an error, never a caret.
-    fn span_suspension(&self, e: Expr, start: usize) -> Expr {
-        self.span_lines_from(e, start)
-    }
-
-    /// Wrap `e`, read from token `start` up to the last token consumed, with
-    /// that extent, which may cover several lines (see [`Span::end_line`]).
-    fn span_lines_from(&self, e: Expr, start: usize) -> Expr {
-        let (first, last) = (&self.toks[start], &self.toks[self.pos.saturating_sub(1)]);
-        let span = Span {
-            line: first.line,
-            end_line: last.line,
-            start: first.col,
-            end: last.end_col,
-            ..Span::NONE
-        };
-        Expr::Spanned(Box::new(e), span)
+        (a.line, a.col + 1, b.end_line, end + 1)
     }
 
     /// Wrap `e`, read from token `start` up to the last token consumed, with that
-    /// extent as its caret span. A span records one line, so an expression
-    /// continued onto another line is returned unwrapped.
+    /// extent as its span.
     fn span_from(&self, e: Expr, start: usize) -> Expr {
-        let (first, last) = (&self.toks[start], &self.toks[self.pos.saturating_sub(1)]);
-        if first.line != last.line {
-            return e;
-        }
-        spanned(e, first.line, first.col, last.end_col, 0, 0)
+        let first = &self.toks[start];
+        self.spanned(e, (first.line, first.col), None)
     }
 
     /// A simple statement must end the logical line or be followed by `;`.
@@ -1185,6 +1157,13 @@ impl Parser {
         if self.misplaced.is_none() {
             let e = self.compiler_err_span(msg, from, to);
             self.misplaced = Some(format!("{e}{SYNTAX_FIELD}nosrc=1"));
+        }
+    }
+
+    /// The symbol table's `check_name` for a name bound by tokens `from..=to`.
+    fn note_bound_name(&mut self, name: &str, from: usize, to: usize) {
+        if name == "__debug__" {
+            self.note_symtable_error("cannot assign to __debug__", from, to);
         }
     }
 
@@ -1315,7 +1294,8 @@ impl Parser {
                     | Expr::Lambda { .. }
                     | Expr::NamedExpr(..)
             );
-            if matches!(e, Expr::Yield(_) | Expr::YieldFrom(_)) {
+            // `a = yield_expr '='`; a parenthesized one is a `genexp | group`.
+            if matches!(e, Expr::Yield(_) | Expr::YieldFrom(_)) && !self.groups.contains_key(&a) {
                 return Err(self.err_span("assignment to yield expression not possible", a, b));
             }
             let msg = if single && comparable {
@@ -1875,9 +1855,15 @@ impl Parser {
                 }
                 "assert" => {
                     self.advance();
-                    let test = self.under(stmt, Self::parse_expr)?;
+                    let start = self.pos;
+                    let test = self.under(stmt, Self::parse_assert_operand)?;
+                    let test = if test.span().is_some() {
+                        test
+                    } else {
+                        self.span_from(test, start)
+                    };
                     let msg = if self.eat_op(",") {
-                        Some(self.under(stmt, Self::parse_expr)?)
+                        Some(self.under(stmt, Self::parse_assert_operand)?)
                     } else {
                         None
                     };
@@ -1946,6 +1932,7 @@ impl Parser {
     fn parse_type_alias(&mut self, out: &mut Vec<Stmt>, line: u32) -> Result<(), String> {
         self.advance(); // type
         let name = self.expect_name()?;
+        self.note_bound_name(&name, self.pos - 1, self.pos - 1);
         let params = self.parse_type_params()?;
         self.expect_op("=")?;
         // `simple_stmt` → `type_alias` → `expression`.
@@ -2016,6 +2003,13 @@ impl Parser {
         {
             return Err(self.err_span("invalid syntax", first_start + 1, first_start + 1));
         }
+        if self.at_op(":=") && !matches!(first, Expr::Tuple(_)) {
+            return Err(if self.is_bare_name(&first, first_start) {
+                self.err_here("invalid syntax")
+            } else {
+                self.invalid_named_expression(&first, first_start)
+            });
+        }
         // Annotated assignment: target: ann [= value]
         if self.at_op(":") {
             self.advance();
@@ -2062,13 +2056,14 @@ impl Parser {
                     self.yield_at = Some((self.pos, simple_stmt + 3));
                 }
                 let value = self.under(simple_stmt + 2, Self::parse_exprlist)?;
-                out.push(Stmt::new(
+                out.push(self.spanned_stmt(
                     StmtKind::AugAssign {
                         target: first,
                         op,
                         value,
                     },
                     line,
+                    first_start,
                 ));
                 return Ok(());
             }
@@ -2107,10 +2102,15 @@ impl Parser {
             for (t, &(from, to)) in targets.iter_mut().zip(&spans) {
                 if matches!(t, Expr::Tuple(_) | Expr::List(_)) {
                     let (a, b) = (&self.toks[from], &self.toks[to]);
-                    if a.line == b.line {
-                        let bare = std::mem::replace(t, Expr::Tuple(Vec::new()));
-                        *t = spanned(bare, a.line, a.col, b.end_col, 0, 0);
-                    }
+                    let span = Span {
+                        line: a.line,
+                        start: a.col,
+                        end_line: b.end_line,
+                        end: b.end_col,
+                        ..Span::NONE
+                    };
+                    let bare = std::mem::replace(t, Expr::Tuple(Vec::new()));
+                    *t = Expr::Spanned(Box::new(bare), span);
                 }
             }
             out.push(Stmt::new(
@@ -2446,6 +2446,7 @@ impl Parser {
                 TypeParamKind::TypeVar
             };
             let name = self.expect_name()?;
+            self.note_bound_name(&name, self.pos - 1, self.pos - 1);
             let mut bound = None;
             if self.at_op(":") {
                 let colon = self.pos;
@@ -2524,6 +2525,7 @@ impl Parser {
         // and parameter list are under it.
         let saved = self.rule(3)?;
         let rule = self.level;
+        let def = self.pos;
         self.advance(); // def
         let name = self.expect_name()?;
         // The `(` is a forced token (`&&'('`): an optional type-parameter list
@@ -2547,6 +2549,7 @@ impl Parser {
             params.annotations.push(("return".to_string(), ret));
         }
         let body = self.parse_scope_body("function definition", line, true)?;
+        self.note_bound_name(&name, def, self.last_real_token());
         self.level = saved;
         out.push(Stmt::new(
             StmtKind::FuncDef {
@@ -2632,6 +2635,7 @@ impl Parser {
                     let name_at = self.pos;
                     let star_name = self.expect_name()?;
                     check_dup(self, &star_name, name_at);
+                    self.note_bound_name(&star_name, name_at, name_at);
                     if close == ")" && self.at_op(":") {
                         self.advance();
                         // PEP 646: `*args: *Ts` annotates with `(*Ts,)[0]`.
@@ -2652,6 +2656,7 @@ impl Parser {
                 let name_at = self.pos;
                 let kw_name = self.expect_name()?;
                 check_dup(self, &kw_name, name_at);
+                self.note_bound_name(&kw_name, name_at, name_at);
                 seen_kwargs = true;
                 if close == ")" && self.at_op(":") {
                     self.advance();
@@ -2665,6 +2670,7 @@ impl Parser {
             let name_at = self.pos;
             let name = self.expect_name()?;
             check_dup(self, &name, name_at);
+            self.note_bound_name(&name, name_at, name_at);
             // `name: annotation` — recorded for `__annotations__` (only in a
             // `def`, `close == ")"`; a `lambda` has no annotations).
             if close == ")" && self.eat_op(":") {
@@ -2718,6 +2724,7 @@ impl Parser {
         let saved = self.rule(3)?;
         let rule = self.level;
         let first_base = rule + 6;
+        let class = self.pos;
         self.advance(); // class
         let name = self.expect_name()?;
         let type_params = self.parse_type_params()?; // PEP 695 `class C[T](...)`
@@ -2766,7 +2773,7 @@ impl Parser {
                     late_order = late_order.or(order.positional().err());
                     // An argument is an `assignment_expression` or an `expression`.
                     let start = self.pos;
-                    bases.push(self.under(level, Self::parse_namedexpr)?);
+                    bases.push(self.under(level, Self::parse_named_argument)?);
                     self.comma_hint(start)?;
                 }
                 if !self.eat_op(",") {
@@ -2777,8 +2784,9 @@ impl Parser {
             self.expect_op(")")?;
         }
         let body = self.parse_scope_body("class definition", line, false)?;
+        self.note_bound_name(&name, class, self.last_real_token());
         self.level = saved;
-        out.push(Stmt::new(
+        out.push(self.spanned_stmt(
             StmtKind::ClassDef {
                 name,
                 type_params,
@@ -2788,6 +2796,7 @@ impl Parser {
                 decorators,
             },
             line,
+            class,
         ));
         Ok(())
     }
@@ -2881,12 +2890,16 @@ impl Parser {
             });
             self.except_star = outer;
             let hbody = hbody?;
+            if let Some(name) = &name {
+                self.note_bound_name(name, except_tok, self.last_real_token());
+            }
             bare_handler = Some((typ.is_none(), except_tok, self.last_real_token()));
             handlers.push(ExceptHandler {
                 typ,
                 name,
                 body: hbody,
                 star,
+                span: Some(self.token_span(except_tok, self.last_real_token())),
             });
         }
         // A `try` block that catches nothing and cleans up nothing is not a
@@ -3209,7 +3222,16 @@ impl Parser {
     }
 
     /// A pattern node over tokens `start` to the last one read.
-    fn pattern(&self, kind: PatternKind, start: usize) -> Pattern {
+    fn pattern(&mut self, kind: PatternKind, start: usize) -> Pattern {
+        if let PatternKind::Capture(name)
+        | PatternKind::As(_, name)
+        | PatternKind::Star(Some(name))
+        | PatternKind::Mapping {
+            rest: Some(name), ..
+        } = &kind
+        {
+            self.note_bound_name(name, start, self.pos - 1);
+        }
         Pattern {
             kind,
             loc: self.loc(start, self.pos - 1),
@@ -3223,8 +3245,8 @@ impl Parser {
         Loc {
             lineno: a.line,
             col_offset: self.byte_col(a.line, a.col),
-            end_lineno: b.line,
-            end_col_offset: self.byte_col(b.line, b.end_col),
+            end_lineno: b.end_line,
+            end_col_offset: self.byte_col(b.end_line, b.end_col),
         }
     }
 
@@ -3279,7 +3301,10 @@ impl Parser {
             {
                 let kn = self.expect_name()?;
                 self.expect_op("=")?;
-                kw.push((kn, self.parse_pattern()?));
+                let value = self.pos;
+                let pattern = self.parse_pattern()?;
+                self.note_bound_name(&kn, value, self.pos - 1);
+                kw.push((kn, pattern));
             } else {
                 pos.push(self.parse_pattern()?);
                 if !kw.is_empty() {
@@ -3329,6 +3354,7 @@ impl Parser {
     }
 
     fn parse_import(&mut self, out: &mut Vec<Stmt>, line: u32) -> Result<(), String> {
+        let first = self.pos;
         self.advance();
         self.names_after_import()?;
         let mut names = Vec::new();
@@ -3353,7 +3379,7 @@ impl Parser {
                 break;
             }
         }
-        out.push(Stmt::new(StmtKind::Import(names), line));
+        out.push(self.spanned_stmt(StmtKind::Import(names), line, first));
         Ok(())
     }
 
@@ -3522,18 +3548,91 @@ impl Parser {
         let start = self.pos;
         let e = self.parse_ternary()?;
         if self.at_op(":=") {
-            self.advance();
-            let level = self.level + 1;
-            let v = self.under(level, Self::parse_ternary)?;
-            // Its extent locates the symbol table's errors.
-            return Ok(self.span_lines_from(Expr::NamedExpr(Box::new(e), Box::new(v)), start));
+            if !self.is_bare_name(&e, start) {
+                return Err(self.invalid_named_expression(&e, start));
+            }
+            return self.named_value(e, start);
         }
         Ok(e)
     }
 
+    /// The `:= value` after the target `e`, which was read from token `start`.
+    fn named_value(&mut self, e: Expr, start: usize) -> Result<Expr, String> {
+        self.advance();
+        let level = self.level + 1;
+        let v = self.under(level, Self::parse_ternary)?;
+        // Its extent locates the symbol table's errors.
+        Ok(self.span_from(Expr::NamedExpr(Box::new(e), Box::new(v)), start))
+    }
+
+    /// Whether `e`, read from token `start`, is a name outside parentheses, the
+    /// one thing `:=` can bind.
+    fn is_bare_name(&self, e: &Expr, start: usize) -> bool {
+        matches!(e.unspanned(), Expr::Name(_)) && self.pos == start + 1
+    }
+
+    /// `invalid_named_expression`: `:=`, the current token, after `e`, which was
+    /// read from token `start` and cannot be its target.
+    fn invalid_named_expression(&mut self, e: &Expr, start: usize) -> String {
+        let walrus = self.pos;
+        self.advance();
+        if self.parse_ternary().is_err() {
+            return self.err_span("invalid syntax", walrus, walrus);
+        }
+        let msg = format!(
+            "cannot use assignment expressions with {}",
+            expr_name(unspan(e))
+        );
+        let (from, to) = self.ungrouped((start, walrus - 1));
+        self.err_span(&msg, from, to)
+    }
+
+    /// An operand of `assert`, with `invalid_assert_stmt`: an `=` or `:=` and an
+    /// expression after it.
+    fn parse_assert_operand(&mut self) -> Result<Expr, String> {
+        let start = self.pos;
+        let e = self.parse_expr()?;
+        let is_walrus = self.at_op(":=");
+        if !is_walrus && !self.at_op("=") {
+            return Ok(e);
+        }
+        let op = self.pos;
+        self.advance();
+        let value = self.pos;
+        if self.parse_expr().is_err() {
+            return Err(self.err_span("invalid syntax", op, op));
+        }
+        let msg = if is_walrus {
+            "cannot use named expression without parentheses here".to_string()
+        } else {
+            format!(
+                "cannot assign to {} here. Maybe you meant '==' instead of '='?",
+                expr_name(unspan(&e))
+            )
+        };
+        let from = self.ungrouped((start, op - 1)).0;
+        let to = self.ungrouped((value, self.pos - 1)).1;
+        Err(self.err_span(&msg, from, to))
+    }
+
+    /// A call argument's or class base's `named_expression`. pegen reads it as
+    /// `assignment_expression | expression !':='`, so a `:=` after anything but
+    /// a name is just invalid syntax.
+    fn parse_named_argument(&mut self) -> Result<Expr, String> {
+        let start = self.pos;
+        let e = self.parse_ternary()?;
+        if !self.at_op(":=") {
+            return Ok(e);
+        }
+        if !self.is_bare_name(&e, start) {
+            return Err(self.err_here("invalid syntax"));
+        }
+        self.named_value(e, start)
+    }
+
     /// `expression`: what most rules take where one (non-tuple) expression is
-    /// wanted. An unparenthesized `:=` is not one (`with x := 1:`, `assert x
-    /// := 1`, `return x := 1` are `invalid syntax` at the `:=`); the rules that
+    /// wanted. An unparenthesized `:=` is not one (`with x := 1:` and
+    /// `return x := 1` are `invalid syntax` at the `:=`); the rules that
     /// take a `named_expression` call [`Self::parse_namedexpr`].
     fn parse_expr(&mut self) -> Result<Expr, String> {
         self.parse_ternary()
@@ -3583,19 +3682,22 @@ impl Parser {
         let (Some(&first), Some(&last), true) = (items.first(), items.last(), closed) else {
             return Ok(());
         };
-        // A group has no node of its own: `'a' (x) 'b'` underlines the `x`.
-        let ungroup = |(mut a, mut b): (usize, usize)| {
-            while matches!(self.groups.get(&a), Some(&(close, _, _)) if close == b) {
-                a += 1;
-                b -= 1;
-            }
-            (a, b)
-        };
+        // `'a' (x) 'b'` underlines the `x`.
         Err(self.err_span(
             "invalid syntax. Is this intended to be part of the string?",
-            ungroup(first).0,
-            ungroup(last).1,
+            self.ungrouped(first).0,
+            self.ungrouped(last).1,
         ))
+    }
+
+    /// The tokens of the expression in `(from, to)` without the parentheses
+    /// around it: a group has no node of its own.
+    fn ungrouped(&self, (mut from, mut to): (usize, usize)) -> (usize, usize) {
+        while matches!(self.groups.get(&from), Some(&(close, _, _)) if close == to) {
+            from += 1;
+            to -= 1;
+        }
+        (from, to)
     }
 
     fn parse_ternary_inner(&mut self) -> Result<Expr, String> {
@@ -3656,13 +3758,14 @@ impl Parser {
     fn parse_or(&mut self) -> Result<Expr, String> {
         let saved = self.rule(1)?;
         let level = self.level;
+        let start = self.pos;
         let mut e = self.parse_and()?;
         if self.at_kw("or") {
             let mut items = vec![e];
             while self.eat_kw("or") {
                 items.push(self.under(level + 2, Self::parse_and)?);
             }
-            e = Expr::BoolOp(BoolOp::Or, items);
+            e = self.span_from(Expr::BoolOp(BoolOp::Or, items), start);
         }
         self.level = saved;
         Ok(e)
@@ -3672,13 +3775,14 @@ impl Parser {
     fn parse_and(&mut self) -> Result<Expr, String> {
         let saved = self.rule(1)?;
         let level = self.level;
+        let start = self.pos;
         let mut e = self.parse_not()?;
         if self.at_kw("and") {
             let mut items = vec![e];
             while self.eat_kw("and") {
                 items.push(self.under(level + 2, Self::parse_not)?);
             }
-            e = Expr::BoolOp(BoolOp::And, items);
+            e = self.span_from(Expr::BoolOp(BoolOp::And, items), start);
         }
         self.level = saved;
         Ok(e)
@@ -3687,8 +3791,10 @@ impl Parser {
     /// `inversion`: one level, and one more per `not`.
     fn parse_not(&mut self) -> Result<Expr, String> {
         let saved = self.rule(1)?;
+        let start = self.pos;
         let e = if self.eat_kw("not") {
-            Expr::UnaryOp(UnOp::Not, Box::new(self.parse_not()?))
+            let operand = self.parse_not()?;
+            self.span_from(Expr::UnaryOp(UnOp::Not, Box::new(operand)), start)
         } else {
             self.parse_comparison()?
         };
@@ -3753,15 +3859,8 @@ impl Parser {
             // CPython underlines a comparison with a plain `^` span (no `~^~`
             // operator anchor), so a bare `a < b` that spans the whole line is
             // hidden and `x = a < b` shows `^^^^^`.
-            let end = self.prev_end_col();
-            Ok(spanned(
-                Expr::Compare(Box::new(left), ops),
-                sl,
-                sc,
-                end,
-                0,
-                0,
-            ))
+            let e = Expr::Compare(Box::new(left), ops);
+            Ok(self.spanned(e, (sl, sc), None))
         }
     }
 
@@ -3868,15 +3967,8 @@ impl Parser {
         let unary = |p: &mut Self, op: UnOp| -> Result<Expr, String> {
             p.advance();
             let operand = p.parse_unary()?;
-            let end = p.prev_end_col();
-            Ok(spanned(
-                Expr::UnaryOp(op, Box::new(operand)),
-                sl,
-                sc,
-                end,
-                0,
-                0,
-            ))
+            let e = Expr::UnaryOp(op, Box::new(operand));
+            Ok(p.spanned(e, (sl, sc), None))
         };
         if self.at_op("-") {
             return unary(self, UnOp::Neg);
@@ -3896,19 +3988,13 @@ impl Parser {
         let (sl, sc) = (self.line(), self.col());
         let base = self.parse_await_postfix()?;
         if self.at_op("**") {
-            let (opc, ope) = (self.col(), self.cur_end_col());
+            let op = (self.line(), self.col());
             self.advance();
+            let op_end = self.prev_end();
             let exp = self.parse_unary()?; // right-assoc, binds unary on the right
-            let end = self.prev_end_col();
             self.level = saved;
-            return Ok(spanned(
-                Expr::BinOp(BinOp::Pow, Box::new(base), Box::new(exp)),
-                sl,
-                sc,
-                end,
-                opc,
-                ope,
-            ));
+            let e = Expr::BinOp(BinOp::Pow, Box::new(base), Box::new(exp));
+            return Ok(self.spanned(e, (sl, sc), Some((op, op_end))));
         }
         self.level = saved;
         Ok(base)
@@ -3922,7 +4008,7 @@ impl Parser {
             // The operand is a `primary` directly under this rule: read it one
             // level down so its own `await_primary` charge lands back here.
             let operand = self.under(self.level - 1, Self::parse_await_postfix)?;
-            self.span_suspension(Expr::Await(Box::new(operand)), start)
+            self.span_from(Expr::Await(Box::new(operand)), start)
         } else {
             self.parse_primary()?
         };
@@ -3966,44 +4052,33 @@ impl Parser {
 
     /// The trailers after a primary's atom, each read under the primary's
     /// `_raw` rule (the current level).
-    fn parse_trailers(
-        &mut self,
-        mut e: Expr,
-        (start_line, start_col): (u32, u32),
-    ) -> Result<Expr, String> {
+    ///
+    /// An attribute on a later line than its value is located at the attribute's
+    /// name, and so is a call of it (codegen's
+    /// `update_start_location_to_match_attr`): `callee` is where the last
+    /// trailer, if an attribute, puts a call.
+    fn parse_trailers(&mut self, mut e: Expr, start: Pos) -> Result<Expr, String> {
+        let mut callee = start;
         loop {
+            let here = (self.line(), self.col());
             if self.at_op("(") {
                 // Anchor the call's `(...)` bracket region for the `~~~^^^` caret.
-                let paren_col = self.col();
                 e = self.parse_call(e)?;
-                let end = self.prev_end_col();
-                e = spanned(e, start_line, start_col, end, paren_col, end);
+                e = self.spanned(e, callee, Some((here, self.prev_end())));
+                callee = start;
             } else if self.at_op("[") {
-                let bracket_col = self.col();
                 self.advance();
                 let sub = self.parse_subscript()?;
                 self.expect_op("]")?;
-                let end = self.prev_end_col();
-                e = spanned(
-                    Expr::Subscript(Box::new(e), Box::new(sub)),
-                    start_line,
-                    start_col,
-                    end,
-                    bracket_col,
-                    end,
-                );
+                e = Expr::Subscript(Box::new(e), Box::new(sub));
+                e = self.spanned(e, start, Some((here, self.prev_end())));
+                callee = start;
             } else if self.at_op(".") {
                 self.advance();
+                let name = (self.line(), self.col());
                 let attr = self.expect_name()?;
-                let end = self.prev_end_col();
-                e = spanned(
-                    Expr::Attribute(Box::new(e), attr),
-                    start_line,
-                    start_col,
-                    end,
-                    0,
-                    0,
-                );
+                callee = if name.0 == start.0 { start } else { name };
+                e = self.spanned(Expr::Attribute(Box::new(e), attr), callee, None);
             } else {
                 return Ok(e);
             }
@@ -4111,7 +4186,7 @@ impl Parser {
                 late_order = late_order.or(order.positional().err());
                 let start = self.pos;
                 let level = if first { raw + 2 } else { raw + 6 };
-                let e = self.under(level, Self::parse_namedexpr)?;
+                let e = self.under(level, Self::parse_named_argument)?;
                 // Generator expression as sole argument: f(x for x in xs). With
                 // anything else in the call it must have its own parentheses.
                 if self.at_comp_for() {
@@ -4125,7 +4200,10 @@ impl Parser {
                             self.pos - 1,
                         ));
                     }
-                    args.push(Expr::GenExp(Box::new(e), comps));
+                    // The expression's extent is that of the call's parentheses.
+                    self.pos += 1;
+                    args.push(self.span_from(Expr::GenExp(Box::new(e), comps), start - 1));
+                    self.pos -= 1;
                 } else {
                     self.comma_hint(start)?;
                     args.push(e);
@@ -4260,7 +4338,6 @@ impl Parser {
                 self.parse_string_group()
             }
             Tok::Name(n) => {
-                let (nl, nc, ne) = (self.line(), self.col(), self.cur_end_col());
                 self.advance();
                 match n.as_str() {
                     "None" => Ok(Expr::None),
@@ -4293,7 +4370,7 @@ impl Parser {
                             let operand = self.under(yield_expr, Self::parse_exprlist)?;
                             Expr::Yield(Some(Box::new(operand)))
                         };
-                        Ok(self.span_suspension(e, start))
+                        Ok(self.span_from(e, start))
                     }
                     // A reserved word where an atom was expected — a dangling
                     // `except:` / `else:` at statement level, `x = while`, or
@@ -4308,17 +4385,31 @@ impl Parser {
                     }
                     // A bare name load carries its span so an undefined-name
                     // traceback underlines exactly the name.
-                    _ => Ok(spanned(Expr::Name(n), nl, nc, ne, 0, 0)),
+                    _ => Ok(self.span_from(Expr::Name(n), self.pos - 1)),
                 }
             }
             Tok::Ident(n) => {
-                let (nl, nc, ne) = (self.line(), self.col(), self.cur_end_col());
                 self.advance();
-                Ok(spanned(Expr::Name(n), nl, nc, ne, 0, 0))
+                Ok(self.span_from(Expr::Name(n), self.pos - 1))
             }
             Tok::Op(o) => match o.as_str() {
-                "(" => self.parse_paren(),
-                "[" => self.parse_list(),
+                "(" | "[" => {
+                    let open = self.pos;
+                    let e = if o == "(" {
+                        self.parse_paren()?
+                    } else {
+                        self.parse_list()?
+                    };
+                    // Unpacking an element into the display can raise.
+                    Ok(match &e {
+                        Expr::Tuple(items) | Expr::List(items)
+                            if items.iter().any(|i| matches!(i, Expr::Starred(_))) =>
+                        {
+                            self.span_from(e, open)
+                        }
+                        _ => e,
+                    })
+                }
                 "{" => self.parse_brace(),
                 "..." => {
                     self.advance();
@@ -4343,8 +4434,7 @@ impl Parser {
         let tok = &self.toks[self.pos];
         let body: Vec<char> = raw.chars().collect();
         let breaks = body.iter().filter(|c| **c == '\n').count() as u32;
-        // The token's `line` is the one it ends on.
-        let first_line = tok.line.checked_sub(breaks)?;
+        let first_line = tok.line;
         let text: Vec<char> = self.lines.get(first_line as usize - 1)?.chars().collect();
         let start = if breaks == 0 {
             // `tok.col` is where the token (its prefix included) starts.
@@ -4385,7 +4475,7 @@ impl Parser {
                 }
                 Tok::FString(raw, is_raw) => {
                     // The line the token ends on: its closing quotes.
-                    let line = self.line();
+                    let line = self.toks[self.pos].end_line;
                     let origin = self.fstring_origin(&raw);
                     self.advance();
                     any_f = true;
@@ -4395,7 +4485,7 @@ impl Parser {
                 }
                 Tok::TString(raw, is_raw) => {
                     // The line the token ends on: its closing quotes.
-                    let line = self.line();
+                    let line = self.toks[self.pos].end_line;
                     let origin = self.fstring_origin(&raw);
                     self.advance();
                     any_t = true;
@@ -4721,17 +4811,12 @@ impl Parser {
         // `{` sits one column before the field's text, `}` one past its end.
         let span = origin.map_or(Span::NONE, |o| {
             let ((line, open), (end_line, close)) = (o.locate(0), o.locate(chars.len()));
-            if line != end_line {
-                return Span::NONE;
-            }
             Span {
                 line,
-                end_line: line,
+                end_line,
                 start: open - 1,
                 end: close + 1,
-                anchor_start: 0,
-                anchor_end: 0,
-                suppress: false,
+                ..Span::NONE
             }
         });
         let mut out = Vec::with_capacity(2);
@@ -4777,7 +4862,7 @@ impl Parser {
             let comps = self.under(atom + 2, Self::parse_comprehension_clauses)?;
             self.starred_comprehension_item(&first, start, first_end)?;
             self.expect_op(")")?;
-            return Ok(Expr::GenExp(Box::new(first), comps));
+            return Ok(self.span_from(Expr::GenExp(Box::new(first), comps), start - 1));
         }
         self.comma_hint(start)?;
         if self.at_op(",") {
@@ -4824,7 +4909,7 @@ impl Parser {
             self.starred_comprehension_item(&first, start, first_end)?;
             self.expect_op("]")?;
             // Its extent locates the symbol table's errors.
-            return Ok(self.span_lines_from(Expr::ListComp(Box::new(first), comps), open));
+            return Ok(self.span_from(Expr::ListComp(Box::new(first), comps), open));
         }
         self.comma_hint(start)?;
         let mut items = vec![first];
@@ -4846,12 +4931,13 @@ impl Parser {
     /// and CPython underlines the display; a comprehension raises from inside
     /// its own hidden function, so it is left unwrapped.
     fn parse_brace(&mut self) -> Result<Expr, String> {
-        let (open, line, start) = (self.pos, self.line(), self.col());
+        let open = self.pos;
         let e = self.parse_brace_display()?;
         Ok(match e {
-            Expr::Dict(_) | Expr::Set(_) => spanned(e, line, start, self.prev_end_col(), 0, 0),
             // A comprehension's extent locates the symbol table's errors.
-            Expr::DictComp(..) | Expr::SetComp(..) => self.span_lines_from(e, open),
+            Expr::Dict(_) | Expr::Set(_) | Expr::DictComp(..) | Expr::SetComp(..) => {
+                self.span_from(e, open)
+            }
             other => other,
         })
     }

@@ -1,0 +1,479 @@
+#== multiline_spans
+def f(a,b): return a/b
+def g():
+    return f(
+        1,
+        0,
+    )
+import traceback
+try: g()
+except Exception: traceback.print_exc()
+try:
+    c = (1 /
+         0)
+except Exception: traceback.print_exc()
+try:
+    x = int(
+      'x')
+except Exception: traceback.print_exc()
+try:
+    d={}
+    y = (d
+      ['a']
+      ['b'])
+except Exception: traceback.print_exc()
+try:
+    z = [1,2,
+       f(1,
+         0), 4,
+       5]
+except Exception: traceback.print_exc()
+try:
+    f(1,
+      2,
+      3,
+      4,
+      5,
+      6)
+except Exception: traceback.print_exc()
+try:
+    raise ValueError(
+       "a"
+       "b")
+except Exception: traceback.print_exc()
+try:
+    assert (1 ==
+        2), "no"
+except Exception: traceback.print_exc()
+try:
+    a = None
+    a.foo(
+     1).bar(
+     2)
+except Exception: traceback.print_exc()
+z = (1 +
+     "x")
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 8, in <module>
+    try: g()
+         ~^^
+  File "DIR/multiline_spans.py", line 3, in g
+    return f(
+        1,
+        0,
+    )
+  File "DIR/multiline_spans.py", line 1, in f
+    def f(a,b): return a/b
+                       ~^~
+ZeroDivisionError: division by zero
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 11, in <module>
+    c = (1 /
+         ~~^
+         0)
+         ~
+ZeroDivisionError: division by zero
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 15, in <module>
+    x = int(
+      'x')
+ValueError: invalid literal for int() with base 10: 'x'
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 20, in <module>
+    y = (d
+         ~
+      ['a']
+      ^^^^^
+KeyError: 'a'
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 26, in <module>
+    f(1,
+    ~^^^
+      0), 4,
+      ^^
+  File "DIR/multiline_spans.py", line 1, in f
+    def f(a,b): return a/b
+                       ~^~
+ZeroDivisionError: division by zero
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 31, in <module>
+    f(1,
+    ~^^^
+      2,
+      ^^
+    ...<2 lines>...
+      5,
+      ^^
+      6)
+      ^^
+TypeError: f() takes 2 positional arguments but 6 were given
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 39, in <module>
+    raise ValueError(
+       "a"
+       "b")
+ValueError: ab
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 44, in <module>
+    assert (1 ==
+            ^^^^
+        2), "no"
+        ^
+AssertionError: no
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 49, in <module>
+    a.foo(
+    ^^^^^
+AttributeError: 'NoneType' object has no attribute 'foo'
+Traceback (most recent call last):
+  File "DIR/multiline_spans.py", line 53, in <module>
+    z = (1 +
+         ~~^
+         "x")
+         ~~~
+TypeError: unsupported operand type(s) for +: 'int' and 'str'
+rc=1
+#== operation_spans
+import traceback, sys
+class Bad:
+    def __getattr__(s,n): raise RuntimeError(n)
+class B2:
+    def __bool__(s): raise RuntimeError('bool')
+    def __iter__(s): raise RuntimeError('iter')
+    def __contains__(s,x): raise RuntimeError('contains')
+    def __hash__(s): raise RuntimeError('hash')
+    def __format__(s,f): raise RuntimeError('format')
+    def __str__(s): raise RuntimeError('str')
+    def __enter__(s): raise RuntimeError('enter')
+    def __exit__(s,*a): raise RuntimeError('exit')
+    def __getitem__(s,i): raise RuntimeError('getitem')
+    def __setitem__(s,i,v): raise RuntimeError('setitem')
+    def __delitem__(s,i): raise RuntimeError('delitem')
+    def __neg__(s): raise RuntimeError('neg')
+    def __iadd__(s,o): raise RuntimeError('iadd')
+    def __setattr__(s,n,v): raise RuntimeError('setattr')
+    def __delattr__(s,n): raise RuntimeError('delattr')
+b=B2()
+srcs=['(1 in b)','(1 not in b)','b in [1]; (b in {1:2})','{b}','{b:1}','{1:2, b:3}','[*b]','(1,*b)','{*b}','{**b}','f"{b}"','f"{b:3}"','f"{b!s}"','-b','~1.5','not b','b and 1','1 if b else 2','b[0]','b[1:2]','b[0]=1','del b[0]','b.x=1','del b.x','b+=1','x,y=b','x,*y=b','for i in b: pass','[i for i in b]','{i for i in b}','{i:1 for i in b}','(i for i in b)','[i for i in [1] if b]','with b: pass','if b: pass','while b: pass','assert b','assert 0, "m"','print(*b)','print(**b)','raise 5','raise ValueError from 5','import nonexist','from os import nonexist','class Z(5): pass','class Z(b): pass','lambda: 0 + undefined','undefined','del undefined','undefined += 1','1+"a"','1<"a"','1<2<"a"','1 in 5','(1 is 1) + "a"','"a"%5','"%d"%"a"','[1][5]','{}["k"]','(1).foo','None()','len(5)','int("x")','match b:\n  case {"a":1}: pass\n  case [1]: pass\nundefined2','try: 1/0\nexcept b: pass','try: 1/0\nfinally: undefined','@undefined\ndef f(): pass','@b\ndef f(): pass','def f(x=undefined): pass','def f(x:undefined): pass\nf.__annotations__','yield_=[(yield_ for _ in b)]','global q; q=undefined','async def f(): pass\nf().send(5)','x: undefined = 5\n__annotations__','x = b if b else b','type X = undefined\nX.__value__','t"{undefined}"','print(f"{undefined}")','print(1,\n  2,\n  undefined)','(1+\n undefined)','[1,\n 2][\n 5]','dict(a=1,\n **{"a":2})']
+for s in srcs:
+    g={'b':B2(),'__name__':'m'}
+    src='0\n0\n'+s+'\n'
+    sys.stdout.flush()
+    try: exec(compile(src,'<s>','exec'),g)
+    except BaseException as e:
+        tb=e.__traceback__.tb_next
+        print(repr(s), type(e).__name__, str(e)[:60])
+        for f,(l,el,c,ec) in [(t.tb_frame.f_code.co_name,(t.tb_lineno,)+tuple(list(t.tb_frame.f_code.co_positions())[t.tb_lasti//2][1:])) for t in iter_tb(tb)] if False else [(x.name,(x.lineno,x.end_lineno,x.colno,x.end_colno)) for x in traceback.extract_tb(tb)]:
+            if f in ('<module>','<lambda>','f','<listcomp>','<genexpr>'): print('   ',f,l,el,c,ec)
+    else: print(repr(s),'ok')
+#-- expected
+'(1 in b)' RuntimeError contains
+    <module> 3 3 1 7
+'(1 not in b)' RuntimeError contains
+    <module> 3 3 1 11
+'b in [1]; (b in {1:2})' RuntimeError hash
+    <module> 3 3 11 21
+'{b}' RuntimeError hash
+    <module> 3 3 0 3
+'{b:1}' RuntimeError hash
+    <module> 3 3 0 5
+'{1:2, b:3}' RuntimeError hash
+    <module> 3 3 0 10
+'[*b]' RuntimeError iter
+    <module> 3 3 0 4
+'(1,*b)' RuntimeError iter
+    <module> 3 3 0 6
+'{*b}' RuntimeError iter
+    <module> 3 3 0 4
+'{**b}' TypeError 'B2' object is not a mapping
+    <module> 3 3 0 5
+'f"{b}"' RuntimeError format
+    <module> 3 3 2 5
+'f"{b:3}"' RuntimeError format
+    <module> 3 3 2 7
+'f"{b!s}"' RuntimeError str
+    <module> 3 3 2 7
+'-b' RuntimeError neg
+    <module> 3 3 0 2
+'~1.5' TypeError bad operand type for unary ~: 'float'
+    <module> 3 3 0 4
+'not b' RuntimeError bool
+    <module> 3 3 0 5
+'b and 1' RuntimeError bool
+    <module> 3 3 0 7
+'1 if b else 2' RuntimeError bool
+    <module> 3 3 5 6
+'b[0]' RuntimeError getitem
+    <module> 3 3 0 4
+'b[1:2]' RuntimeError getitem
+    <module> 3 3 0 6
+'b[0]=1' RuntimeError setitem
+    <module> 3 3 0 4
+'del b[0]' RuntimeError delitem
+    <module> 3 3 4 8
+'b.x=1' RuntimeError setattr
+    <module> 3 3 0 3
+'del b.x' RuntimeError delattr
+    <module> 3 3 4 7
+'b+=1' RuntimeError iadd
+    <module> 3 3 0 4
+'x,y=b' RuntimeError iter
+    <module> 3 3 0 3
+'x,*y=b' RuntimeError iter
+    <module> 3 3 0 4
+'for i in b: pass' RuntimeError iter
+    <module> 3 3 9 10
+'[i for i in b]' RuntimeError iter
+    <module> 3 3 12 13
+'{i for i in b}' RuntimeError iter
+    <module> 3 3 12 13
+'{i:1 for i in b}' RuntimeError iter
+    <module> 3 3 14 15
+'(i for i in b)' RuntimeError iter
+    <module> 3 3 0 14
+'[i for i in [1] if b]' RuntimeError bool
+    <module> 3 3 19 20
+'with b: pass' RuntimeError enter
+    <module> 3 3 5 6
+'if b: pass' RuntimeError bool
+    <module> 3 3 3 4
+'while b: pass' RuntimeError bool
+    <module> 3 3 6 7
+'assert b' RuntimeError bool
+    <module> 3 3 7 8
+'assert 0, "m"' AssertionError m
+    <module> 3 3 7 8
+'print(*b)' RuntimeError iter
+    <module> 3 3 0 9
+'print(**b)' TypeError Value after ** must be a mapping, not B2
+    <module> 3 3 0 10
+'raise 5' TypeError exceptions must derive from BaseException
+    <module> 3 3 0 7
+'raise ValueError from 5' TypeError exception causes must derive from BaseException
+    <module> 3 3 0 23
+'import nonexist' ModuleNotFoundError No module named 'nonexist'
+    <module> 3 3 0 15
+'from os import nonexist' ImportError cannot import name 'nonexist' from 'os' (/opt/homebrew/Cella
+    <module> 3 3 0 23
+'class Z(5): pass' TypeError int expected at most 2 arguments, got 3
+    <module> 3 3 0 16
+'class Z(b): pass' TypeError B2() takes no arguments
+    <module> 3 3 0 16
+'lambda: 0 + undefined' ok
+'undefined' NameError name 'undefined' is not defined
+    <module> 3 3 0 9
+'del undefined' NameError name 'undefined' is not defined
+    <module> 3 3 4 13
+'undefined += 1' NameError name 'undefined' is not defined
+    <module> 3 3 0 9
+'1+"a"' TypeError unsupported operand type(s) for +: 'int' and 'str'
+    <module> 3 3 0 5
+'1<"a"' TypeError '<' not supported between instances of 'int' and 'str'
+    <module> 3 3 0 5
+'1<2<"a"' TypeError '<' not supported between instances of 'int' and 'str'
+    <module> 3 3 0 7
+'1 in 5' TypeError argument of type 'int' is not a container or iterable
+    <module> 3 3 0 6
+'(1 is 1) + "a"' TypeError unsupported operand type(s) for +: 'bool' and 'str'
+    <module> 3 3 0 14
+'"a"%5' TypeError not all arguments converted during string formatting (requir
+    <module> 3 3 0 5
+'"%d"%"a"' TypeError format argument: %d requires a real number, not str
+    <module> 3 3 0 8
+'[1][5]' IndexError list index out of range
+    <module> 3 3 0 6
+'{}["k"]' KeyError 'k'
+    <module> 3 3 0 7
+'(1).foo' AttributeError 'int' object has no attribute 'foo'
+    <module> 3 3 0 7
+'None()' TypeError 'NoneType' object is not callable
+    <module> 3 3 0 6
+'len(5)' TypeError object of type 'int' has no len()
+    <module> 3 3 0 6
+'int("x")' ValueError invalid literal for int() with base 10: 'x'
+    <module> 3 3 0 8
+'match b:\n  case {"a":1}: pass\n  case [1]: pass\nundefined2' NameError name 'undefined2' is not defined
+    <module> 6 6 0 10
+'try: 1/0\nexcept b: pass' TypeError catching classes that do not inherit from BaseException is n
+    <module> 4 4 0 14
+'try: 1/0\nfinally: undefined' NameError name 'undefined' is not defined
+    <module> 4 4 9 18
+'@undefined\ndef f(): pass' NameError name 'undefined' is not defined
+    <module> 3 3 1 10
+'@b\ndef f(): pass' TypeError 'B2' object is not callable
+    <module> 3 3 1 2
+'def f(x=undefined): pass' NameError name 'undefined' is not defined
+    <module> 3 3 8 17
+'def f(x:undefined): pass\nf.__annotations__' NameError name 'undefined' is not defined
+    <module> 4 4 0 17
+'yield_=[(yield_ for _ in b)]' RuntimeError iter
+    <module> 3 3 8 27
+'global q; q=undefined' NameError name 'undefined' is not defined
+    <module> 3 3 12 21
+'async def f(): pass\nf().send(5)' TypeError can't send non-None value to a just-started coroutine
+    <module> 4 4 0 11
+'x: undefined = 5\n__annotations__' NameError name '__annotations__' is not defined
+    <module> 4 4 0 15
+'x = b if b else b' RuntimeError bool
+    <module> 3 3 9 10
+'type X = undefined\nX.__value__' NameError name 'undefined' is not defined
+    <module> 4 4 0 11
+'t"{undefined}"' NameError name 'undefined' is not defined
+    <module> 3 3 3 12
+'print(f"{undefined}")' NameError name 'undefined' is not defined
+    <module> 3 3 9 18
+'print(1,\n  2,\n  undefined)' NameError name 'undefined' is not defined
+    <module> 5 5 2 11
+'(1+\n undefined)' NameError name 'undefined' is not defined
+    <module> 4 4 1 10
+'[1,\n 2][\n 5]' IndexError list index out of range
+    <module> 3 5 0 3
+'dict(a=1,\n **{"a":2})' TypeError dict() got multiple values for keyword argument 'a'
+    <module> 3 4 0 11
+--err--
+<s>:3: SyntaxWarning: "is" with 'int' literal. Did you mean "=="?
+<s>:3: SyntaxWarning: 'NoneType' object is not callable; perhaps you missed a comma?
+<s>:4: RuntimeWarning: coroutine 'f' was never awaited
+RuntimeWarning: Enable tracemalloc to get the object allocation traceback
+rc=0
+#== except_types
+import json, traceback
+class E1(Exception): pass
+def t(f):
+    try: f()
+    except BaseException as e: print(type(e).__name__, e, '| ctx', type(e.__context__).__name__, '| tb', [x.lineno for x in traceback.extract_tb(e.__traceback__)])
+def a():
+    try: 1/0
+    except 5: pass
+def b():
+    try: 1/0
+    except (ValueError, int): pass
+def c():
+    try: 1/0
+    except undefined: pass
+def d():
+    try: 1/0
+    except (ValueError, (TypeError,)): pass
+def e():
+    try: 1/0
+    except* int: pass
+def f():
+    try: 1/0
+    except* undefined: pass
+def g():
+    try: 1/0
+    except (json.JSONDecodeError, E1): pass
+def h():
+    try: json.loads('{')
+    except (E1, json.JSONDecodeError) as e: print('ok', type(e).__name__)
+def i():
+    try:
+        try: 1/0
+        except ValueError: pass
+        except (): pass
+        except 'x': pass
+    finally: print('fin')
+def j():
+    try: 1/0
+    except ZeroDivisionError: pass
+    except undefined2: pass
+    print('j')
+def k():
+    try: 1/0
+    except* (ExceptionGroup,): pass
+for x in (a,b,c,d,e,f,g,h,i,j,k): print(x.__name__); t(x)
+try:
+    try: 1/0
+    except ValueError: pass
+except ArithmeticError as e: print([x.lineno for x in traceback.extract_tb(e.__traceback__)])
+try: 1/0
+except undefined: pass
+#-- expected
+a
+TypeError catching classes that do not inherit from BaseException is not allowed | ctx ZeroDivisionError | tb [4, 8]
+b
+TypeError catching classes that do not inherit from BaseException is not allowed | ctx ZeroDivisionError | tb [4, 11]
+c
+NameError name 'undefined' is not defined | ctx ZeroDivisionError | tb [4, 14]
+d
+TypeError catching classes that do not inherit from BaseException is not allowed | ctx ZeroDivisionError | tb [4, 17]
+e
+TypeError catching classes that do not inherit from BaseException is not allowed | ctx ZeroDivisionError | tb [4, 20]
+f
+NameError name 'undefined' is not defined | ctx ZeroDivisionError | tb [4, 23]
+g
+ZeroDivisionError division by zero | ctx NoneType | tb [4, 25]
+h
+ok JSONDecodeError
+i
+fin
+TypeError catching classes that do not inherit from BaseException is not allowed | ctx ZeroDivisionError | tb [4, 35]
+j
+j
+k
+TypeError catching ExceptionGroup with except* is not allowed. Use except instead. | ctx ZeroDivisionError | tb [4, 44]
+[47]
+--err--
+Traceback (most recent call last):
+  File "DIR/except_types.py", line 50, in <module>
+    try: 1/0
+         ~^~
+ZeroDivisionError: division by zero
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "DIR/except_types.py", line 51, in <module>
+    except undefined: pass
+           ^^^^^^^^^
+NameError: name 'undefined' is not defined
+rc=1
+#== exec_frames
+for s in ['assert x = 1','assert (x) := 1','assert x, y = 2','assert x, a.b := (2)','assert f() = 1','assert x = ','assert x := ','assert x, y := 1','assert (x := 1)','assert 1 = 1, "a"','assert x = y = 1','assert x +','assert x == 1 = 2']:
+    try: compile(s,'s','exec')
+    except SyntaxError as e: print(repr(s), e.msg, e.lineno, e.offset, e.end_lineno, e.end_offset)
+    else: print(s, 'compiles')
+import warnings, traceback
+exec("import warnings\nwarnings.warn('w')\ndef g(): return 1/0\ntry: g()\nexcept Exception:\n  import traceback; traceback.print_exc()")
+def h(): exec("raise ValueError(5)")
+try: h()
+except ValueError: traceback.print_exc()
+warnings.warn('after')
+async def f(): pass
+exec(compile('f()\n','<s>','exec'))
+#-- expected
+'assert x = 1' cannot assign to name here. Maybe you meant '==' instead of '='? 1 8 1 13
+'assert (x) := 1' cannot use named expression without parentheses here 1 9 1 16
+'assert x, y = 2' cannot assign to name here. Maybe you meant '==' instead of '='? 1 11 1 16
+'assert x, a.b := (2)' cannot use named expression without parentheses here 1 11 1 20
+'assert f() = 1' cannot assign to function call here. Maybe you meant '==' instead of '='? 1 8 1 15
+'assert x = ' invalid syntax 1 10 1 11
+'assert x := ' invalid syntax 1 10 1 12
+'assert x, y := 1' cannot use named expression without parentheses here 1 11 1 17
+assert (x := 1) compiles
+'assert 1 = 1, "a"' cannot assign to literal here. Maybe you meant '==' instead of '='? 1 8 1 13
+'assert x = y = 1' cannot assign to name here. Maybe you meant '==' instead of '='? 1 8 1 13
+'assert x +' invalid syntax 1 11 1 12
+'assert x == 1 = 2' cannot assign to comparison here. Maybe you meant '==' instead of '='? 1 8 1 18
+--err--
+<string>:2: UserWarning: w
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "<string>", line 3, in g
+ZeroDivisionError: division by zero
+Traceback (most recent call last):
+  File "DIR/exec_frames.py", line 8, in <module>
+    try: h()
+         ~^^
+  File "DIR/exec_frames.py", line 7, in h
+    def h(): exec("raise ValueError(5)")
+             ~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "<string>", line 1, in <module>
+ValueError: 5
+DIR/exec_frames.py:10: UserWarning: after
+  warnings.warn('after')
+<s>:1: RuntimeWarning: coroutine 'f' was never awaited
+RuntimeWarning: Enable tracemalloc to get the object allocation traceback
+rc=0

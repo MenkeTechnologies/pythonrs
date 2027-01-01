@@ -1513,7 +1513,8 @@ ok 'from __future__ import barry_as_FLUFL'
 /// An unparenthesized `:=` is a `named_expression`, which only some rules
 /// take (a condition, a call or class argument, a lone subscript, a display
 /// item): where the grammar wants an `expression` it is `invalid syntax` at the
-/// `:=`. Expected output is python3.14's.
+/// `:=`, but for `assert`, which has a message of its own. Expected
+/// output is python3.15's.
 #[test]
 fn a_bare_walrus_only_where_a_named_expression_is_allowed() {
     let out = Command::new(env!("CARGO_BIN_EXE_python"))
@@ -1542,7 +1543,7 @@ for s in ok:
         String::from_utf8_lossy(&out.stdout),
         r#"'with x := 1: pass' invalid syntax 1 8 1 10
 'with f() as y, z := 2: pass' invalid syntax 1 18 1 20
-'assert x := 1' invalid syntax 1 10 1 12
+'assert x := 1' cannot use named expression without parentheses here 1 8 1 14
 'del x := 1' invalid syntax 1 7 1 9
 'x = y := 1' invalid syntax 1 7 1 9
 'for x in y := [1]: pass' invalid syntax 1 12 1 14

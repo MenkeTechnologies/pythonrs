@@ -55,7 +55,7 @@ fn native_items(host: &PyHost, v: &Value) -> Option<(Vec<Value>, Vec<u8>)> {
             let items = d.values().flat_map(|(k, v)| [k.clone(), v.clone()]);
             (items.collect(), Vec::new())
         }
-        PyObj::Set(s) => (s.values().cloned().collect(), Vec::new()),
+        PyObj::Set(s) => (host.set_ordered_values(s), Vec::new()),
         PyObj::Bytearray(b) => (Vec::new(), b.clone()),
         _ => return None,
     })
@@ -71,7 +71,7 @@ fn native_unchanged(host: &PyHost, v: &Value, agreed: &Contents) -> bool {
             let now = d.values().flat_map(|(k, v)| [k, v]);
             d.len() * 2 == was.len() && now.eq(was)
         }
-        Some(PyObj::Set(s)) => s.len() == was.len() && s.values().eq(was),
+        Some(PyObj::Set(s)) => s.len() == was.len() && host.set_ordered_values(s) == *was,
         Some(PyObj::Bytearray(b)) => *b == agreed.bytes,
         _ => true,
     }
@@ -211,7 +211,7 @@ impl Shared {
                 for item in items {
                     let key = host.to_key(&item)?;
                     let item = old.get(&key).cloned().unwrap_or(item);
-                    map.insert(key, item);
+                    map.add(key, item);
                 }
                 PyObj::Set(map)
             }

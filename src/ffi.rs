@@ -2370,19 +2370,23 @@ def new(cls, args):
 import ast
 import functools
 
-def _frame_function(filename, name, line, col, end_col):
+def _frame_function(filename, name, line, col, end_line, end_col):
     # A function whose single statement is `return _n()` placed at exactly
-    # (line, col..end_col) of `filename`, so a traceback through it names that
+    # (line, col)..(end_line, end_col) of `filename`, so a traceback through it names that
     # file, line and caret span — all `traceback.py` reads off a frame.
     def at(node, a=0, b=1):
         node.lineno = node.end_lineno = line
         node.col_offset, node.end_col_offset = a, b
         return node
-    call = at(ast.Call(func=at(ast.Name(id='_n', ctx=ast.Load())), args=[], keywords=[]), col, end_col)
-    ret = at(ast.Return(value=call), col, end_col)
+    def extent(node):
+        at(node, col, end_col).end_lineno = end_line
+        return node
+    call = extent(ast.Call(func=at(ast.Name(id='_n', ctx=ast.Load())), args=[], keywords=[]))
+    ret = extent(ast.Return(value=call))
     arg = at(ast.arg(arg='_n'))
     args = ast.arguments(posonlyargs=[], args=[arg], kwonlyargs=[], kw_defaults=[], defaults=[])
-    fn = at(ast.FunctionDef(name='_f', args=args, body=[ret], decorator_list=[]), 0, end_col)
+    fn = at(ast.FunctionDef(name='_f', args=args, body=[ret], decorator_list=[]))
+    fn.end_lineno, fn.end_col_offset = end_line, end_col
     if hasattr(fn, 'type_params'):
         fn.type_params = []
     mod = ast.Module(body=[fn], type_ignores=[])
@@ -2405,8 +2409,8 @@ def with_tb(exc, frames, tail=None):
     def raiser():
         raise exc
     call = raiser
-    for filename, name, line, col, end_col in reversed(frames):
-        call = functools.partial(_frame_function(filename, name, line, col, end_col), call)
+    for *where, in reversed(frames):
+        call = functools.partial(_frame_function(*where), call)
     try:
         call()
     except BaseException as e:
@@ -3231,13 +3235,13 @@ fn value_to_py_node<'py>(
                         .into_any())
                 }
                 Some(PyObj::Set(s)) => {
-                    let elems = marshal_seq(host, py, &s.values().cloned().collect::<Vec<_>>())?;
+                    let elems = marshal_seq(host, py, &host.set_ordered_values(s))?;
                     Ok(PySet::new(py, &elems)
                         .map_err(|e| e.to_string())?
                         .into_any())
                 }
                 Some(PyObj::Frozenset(s)) => {
-                    let elems = marshal_seq(host, py, &s.values().cloned().collect::<Vec<_>>())?;
+                    let elems = marshal_seq(host, py, &host.set_ordered_values(s))?;
                     Ok(PyFrozenSet::new(py, &elems)
                         .map_err(|e| e.to_string())?
                         .into_any())
@@ -3707,7 +3711,7 @@ fn py_to_value_node(host: &mut PyHost, py: Python, obj: &Bound<PyAny>) -> Result
         for it in obj.try_iter().map_err(|e| e.to_string())? {
             let iv = py_to_value(host, py, &it.map_err(|e| e.to_string())?)?;
             let key = host.to_key(&iv)?;
-            map.insert(key, iv);
+            map.add(key, iv);
         }
         // A `frozenset` stays one (`TypedDict.__optional_keys__`).
         if obj.is_exact_instance_of::<PyFrozenSet>() {
@@ -4053,13 +4057,15 @@ pub fn stack_summary(
             .getattr("FrameSummary")
             .map_err(|e| pyerr_to_error_h(host, py, &e))?;
         let items = PyList::empty(py);
-        for (file, line, name, cols) in parts {
+        for (file, line, name, extent) in parts {
             let kw = PyDict::new(py);
-            kw.set_item("end_lineno", *line)
+            let end_line = extent.map_or(*line, |at| at.end_line);
+            kw.set_item("end_lineno", end_line)
                 .map_err(|e| e.to_string())?;
-            if let Some((c, e)) = cols {
-                kw.set_item("colno", *c).map_err(|e| e.to_string())?;
-                kw.set_item("end_colno", *e).map_err(|e| e.to_string())?;
+            if let Some(at) = extent {
+                kw.set_item("colno", at.start).map_err(|e| e.to_string())?;
+                kw.set_item("end_colno", at.end)
+                    .map_err(|e| e.to_string())?;
             }
             let fs = frame_summary
                 .call((file.as_str(), *line, name.as_str()), Some(&kw))
@@ -5679,13 +5685,18 @@ pub fn traceback_summary(handle: u32) -> Vec<crate::host::SummaryPart> {
             .map(|frame| {
                 let frame = frame?;
                 let col = |name| frame.getattr(name)?.extract::<Option<u32>>();
-                let same_line =
-                    frame.getattr("end_lineno")?.extract::<Option<u32>>()? == col("lineno")?;
+                let extent = (|| {
+                    Some(crate::host::Extent {
+                        start: col("colno").ok()??,
+                        end_line: col("end_lineno").ok()??,
+                        end: col("end_colno").ok()??,
+                    })
+                })();
                 Ok((
                     frame.getattr("filename")?.extract()?,
                     col("lineno")?.unwrap_or(0),
                     frame.getattr("name")?.extract()?,
-                    col("colno")?.zip(col("end_colno")?).filter(|_| same_line),
+                    extent,
                 ))
             })
             .collect()
@@ -6980,6 +6991,11 @@ pub fn class_name(id: u32) -> Option<String> {
             .ok()
             .and_then(|n| n.extract::<String>().ok())
     })
+}
+
+/// Whether foreign object `id` is an exception class.
+pub fn is_exception_class(id: u32) -> bool {
+    Python::attach(|py| fetch(py, id).is_ok_and(|t| is_exception_type(py, &t)))
 }
 
 /// A handle to the CPython *type object* of foreign object `id` — what `type(x)`

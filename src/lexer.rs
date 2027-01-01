@@ -46,6 +46,8 @@ pub struct Token {
     pub tok: Tok,
     pub line: u32,
     pub col: u32,
+    /// The line it ends on: past `line` only for a triple-quoted string.
+    pub end_line: u32,
     pub end_col: u32,
 }
 
@@ -97,6 +99,8 @@ struct Lexer {
     line_start: usize,
     /// Char index where the token currently being scanned begins.
     tok_start: usize,
+    /// The line [`Self::tok_start`] is on and where that line starts.
+    tok_line: (u32, usize),
     /// The brackets currently open: the character, its line, and its 0-based
     /// column — what `'(' was never closed` and a mismatched closer name.
     open: Vec<(char, u32, u32)>,
@@ -126,6 +130,7 @@ pub fn lex(src: &str) -> Result<Lexed, String> {
         deferred: None,
         line_start: 0,
         tok_start: 0,
+        tok_line: (1, 0),
         open: Vec::new(),
     };
     lx.run()?;
@@ -227,11 +232,17 @@ impl Lexer {
         )
     }
 
+    fn start_token(&mut self) {
+        self.tok_start = self.pos;
+        self.tok_line = (self.line, self.line_start);
+    }
+
     fn push(&mut self, tok: Tok) {
         self.out.push(Token {
             tok,
-            line: self.line,
-            col: (self.tok_start.saturating_sub(self.line_start)) as u32,
+            line: self.tok_line.0,
+            col: (self.tok_start - self.tok_line.1) as u32,
+            end_line: self.line,
             end_col: (self.pos.saturating_sub(self.line_start)) as u32,
         });
     }
@@ -306,6 +317,7 @@ impl Lexer {
                                 tok: Tok::Newline,
                                 line,
                                 col,
+                                end_line: line,
                                 end_col: col + 1,
                             });
                         }
@@ -334,7 +346,7 @@ impl Lexer {
         if self.deferred.is_none()
             && !matches!(self.out.last().map(|t| &t.tok), Some(Tok::Newline) | None)
         {
-            self.tok_start = self.pos;
+            self.start_token();
             self.push(Tok::Newline);
         }
         while self.indents.len() > 1 {
@@ -444,7 +456,7 @@ impl Lexer {
         // Record where this token begins so `push` can derive its column. The
         // scan_* helpers each emit exactly one token, so this start holds until
         // the corresponding `push`.
-        self.tok_start = self.pos;
+        self.start_token();
         let c = self.peek().unwrap();
         // String / prefixed string / f-string / bytes.
         if c == '"' || c == '\'' {

@@ -37,6 +37,7 @@ pub mod pyhash;
 pub mod regexpr;
 pub mod repl;
 pub mod rust_ffi;
+pub mod sre;
 pub mod sre_parse;
 pub mod stack;
 pub mod stdio;

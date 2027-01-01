@@ -1,22 +1,14 @@
-//! The pattern checker in front of the regex engines: a port of CPython's
-//! `re/_parser.py` grammar (`parse` and everything it calls) plus the one check
-//! `re/_compiler.py` makes on the parsed tree (a look-behind must be
-//! fixed-width).
+//! The pattern parser: a port of CPython's `re/_parser.py` (`parse` and
+//! everything it calls) plus the one check `re/_compiler.py` makes on the parsed
+//! tree (a look-behind must be fixed-width).
 //!
-//! The engines in [`crate::regexpr`] accept a different language from CPython's
-//! — `a**`, `(?P<a>x)(?P<a>y)` and `(?<=a|bc)` compile there and are errors in
-//! CPython — and their own errors are worded for that language
-//! (`unclosed group`). So every pattern is first parsed the way `sre_parse`
-//! parses it: what it rejects is rejected here with its message and position,
-//! raised as the `re.PatternError` `_constants.PatternError(msg, pattern, pos)`
-//! builds, and only a pattern it accepts reaches an engine.
+//! What it rejects is raised as the `re.PatternError`
+//! `_constants.PatternError(msg, pattern, pos)` builds; what it accepts comes
+//! back as a tree of [`Node`]s, which [`crate::regexpr`] runs.
 //!
-//! The parse builds the subpattern tree only as far as the checks need it:
-//! which item a repeat applies to, and each item's width (`getwidth`), which a
-//! back-reference inside a look-behind and the look-behind itself are measured
-//! by. `_parse_sub`'s two rewrites of an alternation (moving a common prefix out
+//! `_parse_sub`'s two rewrites of an alternation (moving a common prefix out
 //! of the branches, turning single-character branches into a set) are left
-//! out: neither changes a width or what any check sees.
+//! out: neither changes what matches.
 //!
 //! Positions count characters of a `str` pattern and bytes of a `bytes` one —
 //! the caller hands a bytes pattern over latin-1 decoded, one char per byte, as
@@ -25,7 +17,7 @@
 use std::cell::RefCell;
 
 /// `_sre.MAXREPEAT`: a repeat bound must be below it.
-const MAXREPEAT: u128 = 4_294_967_295;
+pub const MAXREPEAT: u128 = 4_294_967_295;
 /// `_sre.MAXGROUPS`.
 const MAXGROUPS: u128 = 1_073_741_823;
 /// `_compiler.MAXCODE` (a 4-byte code word).
@@ -36,9 +28,9 @@ const MAXWIDTH: u128 = 1 << 64;
 const FLAG_LOCALE: i64 = 4;
 const FLAG_VERBOSE: i64 = 64;
 const FLAG_DEBUG: i64 = 128;
-const FLAG_UNICODE: i64 = 32;
+pub const FLAG_UNICODE: i64 = 32;
 const FLAG_ASCII: i64 = 256;
-const TYPE_FLAGS: i64 = FLAG_ASCII | FLAG_LOCALE | FLAG_UNICODE;
+pub const TYPE_FLAGS: i64 = FLAG_ASCII | FLAG_LOCALE | FLAG_UNICODE;
 const GLOBAL_FLAGS: i64 = FLAG_DEBUG;
 
 /// `_parser.FLAGS`: an inline flag letter's bit.
@@ -286,17 +278,58 @@ fn decimal(digits: &str) -> u128 {
     })
 }
 
-/// An item of a parsed subpattern, reduced to what the checks look at.
-#[derive(Clone)]
-enum Node {
-    /// `ANY`, `LITERAL`, `NOT_LITERAL`, `IN`, `RANGE`, `CATEGORY`: one character.
-    Unit,
-    /// `AT`: an anchor, which nothing can repeat.
-    At,
+/// An `AT` code: where an anchor holds. What a line, a word and the end of the
+/// text are depends on the flags in force.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum At {
+    /// `^`
+    Beginning,
+    /// `\A`
+    BeginningString,
+    /// `$`
+    End,
+    /// `\z`, `\Z`
+    EndString,
+    /// `\b`
+    Boundary,
+    /// `\B`
+    NonBoundary,
+}
+
+/// A member of a character set.
+#[derive(Debug, Clone, Copy)]
+pub enum Member {
+    Literal(u32),
+    Range(u32, u32),
+    /// `\d`, `\D`, `\s`, `\S`, `\w` or `\W`, by its letter.
+    Category(char),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RepeatKind {
+    Greedy,
+    Lazy,
+    Possessive,
+}
+
+/// An item of a parsed subpattern.
+#[derive(Debug, Clone)]
+pub enum Node {
+    /// `.`
+    Any,
+    Literal(u32),
+    /// `[...]` or a category escape.
+    In {
+        negate: bool,
+        members: Vec<Member>,
+    },
+    /// An anchor, which nothing can repeat.
+    At(At),
     /// `MAX_REPEAT`/`MIN_REPEAT`/`POSSESSIVE_REPEAT`.
     Repeat {
         min: u128,
         max: u128,
+        kind: RepeatKind,
         item: Vec<Node>,
     },
     /// `SUBPATTERN`: a group, capturing (`group`) or carrying scoped flags.
@@ -310,18 +343,28 @@ enum Node {
     Branch(Vec<Vec<Node>>),
     GroupRef(usize),
     GroupRefExists {
+        group: usize,
         yes: Vec<Node>,
         no: Option<Vec<Node>>,
     },
-    /// `ASSERT`/`ASSERT_NOT`; `dir < 0` is a look-behind.
+    /// `ASSERT`/`ASSERT_NOT`; `behind` is a look-behind's `(min, max)` width.
     Assert {
-        dir: i8,
+        behind: Option<(u128, u128)>,
+        negate: bool,
         p: Vec<Node>,
     },
     Failure,
 }
 
 impl Node {
+    /// A `\d`-like escape outside a set.
+    fn category(c: char) -> Node {
+        Node::In {
+            negate: false,
+            members: vec![Member::Category(c)],
+        }
+    }
+
     fn is_repeat(&self) -> bool {
         matches!(self, Node::Repeat { .. })
     }
@@ -416,7 +459,7 @@ impl State {
                     lo += i;
                     hi += j;
                 }
-                Node::Repeat { min, max, item } => {
+                Node::Repeat { min, max, item, .. } => {
                     let (i, j) = self.getwidth(item);
                     lo += i * min;
                     if *max == MAXREPEAT && j != 0 {
@@ -425,7 +468,7 @@ impl State {
                         hi += j * max;
                     }
                 }
-                Node::Unit => {
+                Node::Any | Node::Literal(_) | Node::In { .. } => {
                     lo += 1;
                     hi += 1;
                 }
@@ -434,7 +477,7 @@ impl State {
                     lo += i;
                     hi += j;
                 }
-                Node::GroupRefExists { yes, no } => {
+                Node::GroupRefExists { yes, no, .. } => {
                     let (mut i, mut j) = self.getwidth(yes);
                     match no {
                         Some(no) => {
@@ -447,7 +490,7 @@ impl State {
                     lo += i;
                     hi += j;
                 }
-                Node::At | Node::Assert { .. } | Node::Failure => {}
+                Node::At(_) | Node::Assert { .. } | Node::Failure => {}
             }
             lo = lo.min(MAXWIDTH);
             hi = hi.min(MAXWIDTH);
@@ -459,7 +502,7 @@ impl State {
 /// What a character-set escape stands for.
 enum ClassCode {
     Literal(u32),
-    In,
+    Category(char),
 }
 
 /// `\N{name}`'s character, as `unicodedata.lookup` finds it.
@@ -522,7 +565,7 @@ fn class_escape(source: &mut Tokenizer, c: char) -> Res<ClassCode> {
         return Ok(ClassCode::Literal(v));
     }
     if "dDsSwW".contains(c) {
-        return Ok(ClassCode::In);
+        return Ok(ClassCode::Category(c));
     }
     let mut escape = format!("\\{c}");
     if let Some(v) = hex_or_named_escape(source, c, &mut escape)? {
@@ -546,20 +589,24 @@ fn class_escape(source: &mut Tokenizer, c: char) -> Res<ClassCode> {
 /// `_escape`: an escape outside a set.
 fn escape(source: &mut Tokenizer, c: char, state: &State) -> Res<Node> {
     match c {
-        'A' | 'b' | 'B' | 'z' | 'Z' => return Ok(Node::At),
-        'd' | 'D' | 's' | 'S' | 'w' | 'W' => return Ok(Node::Unit),
+        'A' => return Ok(Node::At(At::BeginningString)),
+        'b' => return Ok(Node::At(At::Boundary)),
+        'B' => return Ok(Node::At(At::NonBoundary)),
+        'z' | 'Z' => return Ok(Node::At(At::EndString)),
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => return Ok(Node::category(c)),
         _ => {}
     }
-    if simple_escape(c).is_some() {
-        return Ok(Node::Unit);
+    if let Some(v) = simple_escape(c) {
+        return Ok(Node::Literal(v));
     }
     let mut escape = format!("\\{c}");
-    if hex_or_named_escape(source, c, &mut escape)?.is_some() {
-        return Ok(Node::Unit);
+    if let Some(v) = hex_or_named_escape(source, c, &mut escape)? {
+        return Ok(Node::Literal(v));
     }
     if c == '0' {
         source.getwhile(2, is_octdigit, &mut escape)?;
-        return Ok(Node::Unit);
+        let v = u32::from_str_radix(&escape[1..], 8).unwrap_or(0);
+        return Ok(Node::Literal(v));
     }
     if is_digit(c) {
         // An octal escape or a decimal group reference.
@@ -574,7 +621,7 @@ fn escape(source: &mut Tokenizer, c: char, state: &State) -> Res<Node> {
                     let msg = format!("octal escape value {escape} outside of range 0-0o377");
                     return Err(source.error(&msg, escape.chars().count()));
                 }
-                return Ok(Node::Unit);
+                return Ok(Node::Literal(v));
             }
         }
         let n = escape.chars().count();
@@ -590,7 +637,7 @@ fn escape(source: &mut Tokenizer, c: char, state: &State) -> Res<Node> {
         return Err(source.error(&format!("invalid group reference {group}"), n - 1));
     }
     if !c.is_ascii_alphabetic() {
-        return Ok(Node::Unit);
+        return Ok(Node::Literal(c as u32));
     }
     Err(source.error(&format!("bad escape {escape}"), escape.chars().count()))
 }
@@ -654,16 +701,13 @@ fn parse(
             Tok::Char(c) => c,
         };
         match c {
-            '[' => {
-                parse_set(source)?;
-                subpattern.push(Node::Unit);
-            }
+            '[' => subpattern.push(parse_set(source)?),
             '*' | '+' | '?' | '{' => {
                 if !parse_repeat(source, &mut subpattern, c)? {
-                    subpattern.push(Node::Unit);
+                    subpattern.push(Node::Literal(c as u32));
                 }
             }
-            '.' => subpattern.push(Node::Unit),
+            '.' => subpattern.push(Node::Any),
             '(' => {
                 if let Some(node) =
                     parse_group(source, state, &mut verbose, nested, first, &subpattern)?
@@ -671,8 +715,9 @@ fn parse(
                     subpattern.push(node);
                 }
             }
-            '^' | '$' => subpattern.push(Node::At),
-            _ => subpattern.push(Node::Unit),
+            '^' => subpattern.push(Node::At(At::Beginning)),
+            '$' => subpattern.push(Node::At(At::End)),
+            _ => subpattern.push(Node::Literal(c as u32)),
         }
     }
     // Unpack non-capturing groups.
@@ -692,15 +737,19 @@ fn parse(
 }
 
 /// A `[...]` set, the `[` already read.
-fn parse_set(source: &mut Tokenizer) -> Res<()> {
+fn parse_set(source: &mut Tokenizer) -> Res<Node> {
     let here = source.tell() - 1;
-    let mut nonempty = false;
-    source.matches('^')?;
+    let mut members = Vec::new();
+    let negate = source.matches('^')?;
+    let member = |code| match code {
+        ClassCode::Literal(c) => Member::Literal(c),
+        ClassCode::Category(c) => Member::Category(c),
+    };
     loop {
         let Some(this) = source.get()? else {
             return Err(source.error("unterminated character set", source.tell() - here));
         };
-        if this.is(']') && nonempty {
+        if this.is(']') && !members.is_empty() {
             break;
         }
         let code1 = match this {
@@ -713,6 +762,8 @@ fn parse_set(source: &mut Tokenizer) -> Res<()> {
             };
             if that.is(']') {
                 // `[a-]`: the `-` is a literal, and the set ends.
+                members.push(member(code1));
+                members.push(Member::Literal(u32::from('-')));
                 break;
             }
             let code2 = match that {
@@ -724,13 +775,16 @@ fn parse_set(source: &mut Tokenizer) -> Res<()> {
                 source.error(&msg, this.len() + 1 + that.len())
             };
             match (code1, code2) {
-                (ClassCode::Literal(lo), ClassCode::Literal(hi)) if hi >= lo => {}
+                (ClassCode::Literal(lo), ClassCode::Literal(hi)) if hi >= lo => {
+                    members.push(Member::Range(lo, hi))
+                }
                 _ => return Err(bad()),
             }
+        } else {
+            members.push(member(code1));
         }
-        nonempty = true;
     }
-    Ok(())
+    Ok(Node::In { negate, members })
 }
 
 /// A repeat `c` applying to the last item. `Ok(false)` when a `{` turned out
@@ -786,7 +840,7 @@ fn parse_repeat(source: &mut Tokenizer, subpattern: &mut Vec<Node>, c: char) -> 
     };
     let at = source.tell() - here + 1;
     match subpattern.last() {
-        None | Some(Node::At) => return Err(source.error("nothing to repeat", at)),
+        None | Some(Node::At(_)) => return Err(source.error("nothing to repeat", at)),
         Some(n) if n.is_repeat() => return Err(source.error("multiple repeat", at)),
         Some(_) => {}
     }
@@ -800,11 +854,19 @@ fn parse_repeat(source: &mut Tokenizer, subpattern: &mut Vec<Node>, c: char) -> 
         Some(node) => vec![node],
         None => Vec::new(),
     };
-    // `?` makes it lazy and `+` possessive; neither changes what is checked.
-    if !source.matches('?')? {
-        source.matches('+')?;
-    }
-    subpattern.push(Node::Repeat { min, max, item });
+    let kind = if source.matches('?')? {
+        RepeatKind::Lazy
+    } else if source.matches('+')? {
+        RepeatKind::Possessive
+    } else {
+        RepeatKind::Greedy
+    };
+    subpattern.push(Node::Repeat {
+        min,
+        max,
+        kind,
+        item,
+    });
     Ok(true)
 }
 
@@ -874,7 +936,6 @@ fn parse_group(
             }
             Tok::Char(c @ ('=' | '!' | '<')) => {
                 let mut kind = c;
-                let mut dir = 1;
                 let mut outer_lookbehind = None;
                 if c == '<' {
                     let Some(char) = source.get()? else {
@@ -885,7 +946,6 @@ fn parse_group(
                         return Err(source.error(&msg, char.len() + 2));
                     }
                     kind = if char.is('=') { '=' } else { '!' };
-                    dir = -1;
                     outer_lookbehind = Some(state.lookbehindgroups);
                     if state.lookbehindgroups.is_none() {
                         state.lookbehindgroups = Some(state.groups());
@@ -901,7 +961,11 @@ fn parse_group(
                 if kind == '!' && p.is_empty() {
                     return Ok(Some(Node::Failure));
                 }
-                return Ok(Some(Node::Assert { dir, p }));
+                return Ok(Some(Node::Assert {
+                    behind: (c == '<').then(|| state.getwidth(&p)),
+                    negate: kind == '!',
+                    p,
+                }));
             }
             Tok::Char('(') => {
                 let condname = source.getuntil(')', "group name")?;
@@ -944,7 +1008,11 @@ fn parse_group(
                 if !source.matches(')')? {
                     return Err(unterminated(source));
                 }
-                return Ok(Some(Node::GroupRefExists { yes, no }));
+                return Ok(Some(Node::GroupRefExists {
+                    group: condgroup as usize,
+                    yes,
+                    no,
+                }));
             }
             Tok::Char('>') => {
                 capture = false;
@@ -1155,13 +1223,12 @@ fn fix_flags(istext: bool, mut flags: i64) -> Res<i64> {
 /// `_compiler._compile`'s look-behind check, in the order it compiles: the
 /// first look-behind (outermost first, then left to right) whose pattern does
 /// not have one fixed width.
-fn check_lookbehinds(state: &State, p: &[Node]) -> Res<()> {
+fn check_lookbehinds(p: &[Node]) -> Res<()> {
     for node in p {
         match node {
-            Node::Assert { dir, p } => {
-                if *dir < 0 {
-                    let (lo, hi) = state.getwidth(p);
-                    if lo > MAXCODE {
+            Node::Assert { behind, p, .. } => {
+                if let Some((lo, hi)) = behind {
+                    if *lo > MAXCODE {
                         return Err(Refusal::Pattern {
                             msg: "looks too much behind".into(),
                             pos: None,
@@ -1174,33 +1241,50 @@ fn check_lookbehinds(state: &State, p: &[Node]) -> Res<()> {
                         });
                     }
                 }
-                check_lookbehinds(state, p)?;
+                check_lookbehinds(p)?;
             }
             Node::Repeat { item: p, .. } | Node::Group { p, .. } | Node::AtomicGroup(p) => {
-                check_lookbehinds(state, p)?
+                check_lookbehinds(p)?
             }
             Node::Branch(items) => {
                 for item in items {
-                    check_lookbehinds(state, item)?;
+                    check_lookbehinds(item)?;
                 }
             }
-            Node::GroupRefExists { yes, no } => {
-                check_lookbehinds(state, yes)?;
+            Node::GroupRefExists { yes, no, .. } => {
+                check_lookbehinds(yes)?;
                 if let Some(no) = no {
-                    check_lookbehinds(state, no)?;
+                    check_lookbehinds(no)?;
                 }
             }
-            Node::Unit | Node::At | Node::GroupRef(_) | Node::Failure => {}
+            Node::Any
+            | Node::Literal(_)
+            | Node::In { .. }
+            | Node::At(_)
+            | Node::GroupRef(_)
+            | Node::Failure => {}
         }
     }
     Ok(())
 }
 
+/// An accepted pattern.
+#[derive(Debug)]
+pub struct Parsed {
+    pub tree: Vec<Node>,
+    /// `Pattern.flags`: the inline global flags folded in and `re.UNICODE`
+    /// implied for a `str`.
+    pub flags: i64,
+    /// `Pattern.groups`, not counting group 0.
+    pub groups: usize,
+    /// `(name, number)` of each named group, in pattern order.
+    pub names: Vec<(String, usize)>,
+}
+
 /// Parse `pattern` (a `str`'s characters, or a `bytes` latin-1 decoded) with
-/// `flags` as `re._parser.parse` and `re._compiler.compile` do, returning the
-/// pattern's flags as `Pattern.flags` reports them — the inline global flags
-/// folded in and `re.UNICODE` implied for a `str` — or why CPython refuses it.
-pub fn check(pattern: &[char], istext: bool, flags: i64) -> Result<i64, Refusal> {
+/// `flags` as `re._parser.parse` and `re._compiler.compile` do, or say why
+/// CPython refuses it.
+pub fn parse_pattern(pattern: &[char], istext: bool, flags: i64) -> Result<Parsed, Refusal> {
     let mut source = Tokenizer::new(pattern, istext)?;
     let mut state = State {
         flags,
@@ -1220,8 +1304,13 @@ pub fn check(pattern: &[char], istext: bool, flags: i64) -> Result<i64, Refusal>
             });
         }
     }
-    check_lookbehinds(&state, &p)?;
-    Ok(state.flags)
+    check_lookbehinds(&p)?;
+    Ok(Parsed {
+        tree: p,
+        flags: state.flags,
+        groups: state.groups() - 1,
+        names: state.groupdict,
+    })
 }
 
 /// The arguments of the `re.PatternError` last raised by [`raise`], kept until
@@ -1291,7 +1380,7 @@ mod tests {
 
     fn refusal(p: &str) -> Refusal {
         let chars: Vec<char> = p.chars().collect();
-        check(&chars, true, 0).expect_err(p)
+        parse_pattern(&chars, true, 0).expect_err(p)
     }
 
     fn at(msg: &str, pos: usize) -> Refusal {
@@ -1353,11 +1442,12 @@ mod tests {
     fn accepted_patterns_report_their_flags() {
         let chars: Vec<char> = "(?i)a{,3}[]-]\\1?(x)(?<=(a))\\2".chars().collect();
         assert!(
-            check(&chars, true, 0).is_err(),
+            parse_pattern(&chars, true, 0).is_err(),
             "\\1 before group 1 closes is an error"
         );
         let ok: Vec<char> = "(?i)(a)b{,3}[]-](?<=\\1)".chars().collect();
-        assert_eq!(check(&ok, true, 0), Ok(2 | FLAG_UNICODE));
-        assert_eq!(check(&['a'], false, 0), Ok(0));
+        let flags = |p: &[char], istext| parse_pattern(p, istext, 0).map(|p| p.flags);
+        assert_eq!(flags(&ok, true), Ok(2 | FLAG_UNICODE));
+        assert_eq!(flags(&['a'], false), Ok(0));
     }
 }

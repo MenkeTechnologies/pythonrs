@@ -1,0 +1,314 @@
+#== math_functions
+import math
+def t(f,*a,**k):
+    try: r=f(*a,**k); print(f.__name__, a, k, repr(r), type(r).__name__)
+    except BaseException as e: print(f.__name__, a, k, type(e).__name__, e)
+inf=math.inf; nan=math.nan
+for x in [0.0,-0.0,1,-1.5,inf,-inf,nan,5e-324,-5e-324,1e308,2.5,10**400,'s',None,True,2.2250738585072014e-308,1e-310]:
+    for n in 'frexp modf ulp signbit isnormal issubnormal'.split(): t(getattr(math,n),x)
+pairs=[(0.0,1),(0.0,-1),(-0.0,0.0),(0.0,-0.0),(1,2),(1,inf),(inf,0),(nan,1),(1,nan),(nan,nan),(5e-324,0),(1.7976931348623157e308,inf),(1,'a'),(1,),(1,2,3)]
+for p in pairs:
+    for n in 'fmax fmin nextafter'.split(): t(getattr(math,n),*p)
+for s in [0,1,3,10**30,2**53,-1,1.5,None,'x',True]: t(math.nextafter,1.0,2.0,steps=s); t(math.nextafter,1.0,-inf,steps=s); t(math.nextafter,0.0,0.0,steps=s); t(math.nextafter,nan,0.0,steps=s); t(math.nextafter,-3.0,inf,steps=s)
+t(math.nextafter,1.0,2.0,foo=1); t(math.nextafter,1.0,2.0,3)
+for a in [(2,3,4),(0.1,10,-1),(inf,0,nan),(inf,0,1),(inf,1,-inf),(1e308,10,0),(1e308,10,-inf),(nan,1,1),(1,2),(1,2,'x'),(inf,1,1)]: t(math.fma,*a)
+from math.integer import isqrt; print(isqrt(17))
+import math.integer as mi; print(mi.factorial(5), mi.__name__)
+t(math.prod,[1,'a']); t(math.prod,['a',2]); t(math.prod,[[1],2]); t(math.prod,[2,3],start='ab'); t(math.fsum,[1,'a']); t(math.fsum,[inf,-inf]); t(math.fsum,[1e308,1e308]); t(math.sumprod,[1,2],[1,'a'])
+import fractions, decimal
+t(math.prod,[fractions.Fraction(1,2),3]); t(math.prod,[decimal.Decimal('1.5'),2]); t(math.sumprod,[fractions.Fraction(1,2)],[3]); t(math.fsum,[fractions.Fraction(1,2)])
+t(math.log,10**400); t(math.log2,2**5000); t(math.log10,10**400); t(math.log,8,2); t(math.log,10**400,10); t(math.log2,8); t(math.log10,1000); t(math.pow,0,-1); t(math.pow,-8,1/3); t(math.hypot,3,4,12); t(math.factorial,20); t(math.factorial,2.0)
+for a in [((1,2),(4,6)),([1,2,3],[4,5,6]),((1,),(1,2)),((),()),((inf,nan),(0,0)),((nan,),(0,)),((1,"a"),(1,2)),(5,(1,)),((1e200,),(-1e200,)),((1,2),)]: t(math.dist,*a)
+#-- expected
+frexp (0.0,) {} (0.0, 0) tuple
+modf (0.0,) {} (0.0, 0.0) tuple
+ulp (0.0,) {} 5e-324 float
+signbit (0.0,) {} False bool
+isnormal (0.0,) {} False bool
+issubnormal (0.0,) {} False bool
+frexp (-0.0,) {} (-0.0, 0) tuple
+modf (-0.0,) {} (-0.0, -0.0) tuple
+ulp (-0.0,) {} 5e-324 float
+signbit (-0.0,) {} True bool
+isnormal (-0.0,) {} False bool
+issubnormal (-0.0,) {} False bool
+frexp (1,) {} (0.5, 1) tuple
+modf (1,) {} (0.0, 1.0) tuple
+ulp (1,) {} 2.220446049250313e-16 float
+signbit (1,) {} False bool
+isnormal (1,) {} True bool
+issubnormal (1,) {} False bool
+frexp (-1.5,) {} (-0.75, 1) tuple
+modf (-1.5,) {} (-0.5, -1.0) tuple
+ulp (-1.5,) {} 2.220446049250313e-16 float
+signbit (-1.5,) {} True bool
+isnormal (-1.5,) {} True bool
+issubnormal (-1.5,) {} False bool
+frexp (inf,) {} (inf, 0) tuple
+modf (inf,) {} (0.0, inf) tuple
+ulp (inf,) {} inf float
+signbit (inf,) {} False bool
+isnormal (inf,) {} False bool
+issubnormal (inf,) {} False bool
+frexp (-inf,) {} (-inf, 0) tuple
+modf (-inf,) {} (-0.0, -inf) tuple
+ulp (-inf,) {} inf float
+signbit (-inf,) {} True bool
+isnormal (-inf,) {} False bool
+issubnormal (-inf,) {} False bool
+frexp (nan,) {} (nan, 0) tuple
+modf (nan,) {} (nan, nan) tuple
+ulp (nan,) {} nan float
+signbit (nan,) {} False bool
+isnormal (nan,) {} False bool
+issubnormal (nan,) {} False bool
+frexp (5e-324,) {} (0.5, -1073) tuple
+modf (5e-324,) {} (5e-324, 0.0) tuple
+ulp (5e-324,) {} 5e-324 float
+signbit (5e-324,) {} False bool
+isnormal (5e-324,) {} False bool
+issubnormal (5e-324,) {} True bool
+frexp (-5e-324,) {} (-0.5, -1073) tuple
+modf (-5e-324,) {} (-5e-324, -0.0) tuple
+ulp (-5e-324,) {} 5e-324 float
+signbit (-5e-324,) {} True bool
+isnormal (-5e-324,) {} False bool
+issubnormal (-5e-324,) {} True bool
+frexp (1e+308,) {} (0.5562684646268004, 1024) tuple
+modf (1e+308,) {} (0.0, 1e+308) tuple
+ulp (1e+308,) {} 1.99584030953472e+292 float
+signbit (1e+308,) {} False bool
+isnormal (1e+308,) {} True bool
+issubnormal (1e+308,) {} False bool
+frexp (2.5,) {} (0.625, 2) tuple
+modf (2.5,) {} (0.5, 2.0) tuple
+ulp (2.5,) {} 4.440892098500626e-16 float
+signbit (2.5,) {} False bool
+isnormal (2.5,) {} True bool
+issubnormal (2.5,) {} False bool
+frexp (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} OverflowError int too large to convert to float
+modf (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} OverflowError int too large to convert to float
+ulp (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} OverflowError int too large to convert to float
+signbit (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} OverflowError int too large to convert to float
+isnormal (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} OverflowError int too large to convert to float
+issubnormal (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} OverflowError int too large to convert to float
+frexp ('s',) {} TypeError must be real number, not str
+modf ('s',) {} TypeError must be real number, not str
+ulp ('s',) {} TypeError must be real number, not str
+signbit ('s',) {} TypeError must be real number, not str
+isnormal ('s',) {} TypeError must be real number, not str
+issubnormal ('s',) {} TypeError must be real number, not str
+frexp (None,) {} TypeError must be real number, not NoneType
+modf (None,) {} TypeError must be real number, not NoneType
+ulp (None,) {} TypeError must be real number, not NoneType
+signbit (None,) {} TypeError must be real number, not NoneType
+isnormal (None,) {} TypeError must be real number, not NoneType
+issubnormal (None,) {} TypeError must be real number, not NoneType
+frexp (True,) {} (0.5, 1) tuple
+modf (True,) {} (0.0, 1.0) tuple
+ulp (True,) {} 2.220446049250313e-16 float
+signbit (True,) {} False bool
+isnormal (True,) {} True bool
+issubnormal (True,) {} False bool
+frexp (2.2250738585072014e-308,) {} (0.5, -1021) tuple
+modf (2.2250738585072014e-308,) {} (2.2250738585072014e-308, 0.0) tuple
+ulp (2.2250738585072014e-308,) {} 5e-324 float
+signbit (2.2250738585072014e-308,) {} False bool
+isnormal (2.2250738585072014e-308,) {} True bool
+issubnormal (2.2250738585072014e-308,) {} False bool
+frexp (1e-310,) {} (0.5752618031559393, -1029) tuple
+modf (1e-310,) {} (1e-310, 0.0) tuple
+ulp (1e-310,) {} 5e-324 float
+signbit (1e-310,) {} False bool
+isnormal (1e-310,) {} False bool
+issubnormal (1e-310,) {} True bool
+fmax (0.0, 1) {} 1.0 float
+fmin (0.0, 1) {} 0.0 float
+nextafter (0.0, 1) {} 5e-324 float
+fmax (0.0, -1) {} 0.0 float
+fmin (0.0, -1) {} -1.0 float
+nextafter (0.0, -1) {} -5e-324 float
+fmax (-0.0, 0.0) {} 0.0 float
+fmin (-0.0, 0.0) {} -0.0 float
+nextafter (-0.0, 0.0) {} 0.0 float
+fmax (0.0, -0.0) {} 0.0 float
+fmin (0.0, -0.0) {} -0.0 float
+nextafter (0.0, -0.0) {} -0.0 float
+fmax (1, 2) {} 2.0 float
+fmin (1, 2) {} 1.0 float
+nextafter (1, 2) {} 1.0000000000000002 float
+fmax (1, inf) {} inf float
+fmin (1, inf) {} 1.0 float
+nextafter (1, inf) {} 1.0000000000000002 float
+fmax (inf, 0) {} inf float
+fmin (inf, 0) {} 0.0 float
+nextafter (inf, 0) {} 1.7976931348623157e+308 float
+fmax (nan, 1) {} 1.0 float
+fmin (nan, 1) {} 1.0 float
+nextafter (nan, 1) {} nan float
+fmax (1, nan) {} 1.0 float
+fmin (1, nan) {} 1.0 float
+nextafter (1, nan) {} nan float
+fmax (nan, nan) {} nan float
+fmin (nan, nan) {} nan float
+nextafter (nan, nan) {} nan float
+fmax (5e-324, 0) {} 5e-324 float
+fmin (5e-324, 0) {} 0.0 float
+nextafter (5e-324, 0) {} 0.0 float
+fmax (1.7976931348623157e+308, inf) {} inf float
+fmin (1.7976931348623157e+308, inf) {} 1.7976931348623157e+308 float
+nextafter (1.7976931348623157e+308, inf) {} inf float
+fmax (1, 'a') {} TypeError must be real number, not str
+fmin (1, 'a') {} TypeError must be real number, not str
+nextafter (1, 'a') {} TypeError must be real number, not str
+fmax (1,) {} TypeError fmax expected 2 arguments, got 1
+fmin (1,) {} TypeError fmin expected 2 arguments, got 1
+nextafter (1,) {} TypeError nextafter() takes exactly 2 positional arguments (1 given)
+fmax (1, 2, 3) {} TypeError fmax expected 2 arguments, got 3
+fmin (1, 2, 3) {} TypeError fmin expected 2 arguments, got 3
+nextafter (1, 2, 3) {} TypeError nextafter() takes exactly 2 positional arguments (3 given)
+nextafter (1.0, 2.0) {'steps': 0} 1.0 float
+nextafter (1.0, -inf) {'steps': 0} 1.0 float
+nextafter (0.0, 0.0) {'steps': 0} 0.0 float
+nextafter (nan, 0.0) {'steps': 0} nan float
+nextafter (-3.0, inf) {'steps': 0} -3.0 float
+nextafter (1.0, 2.0) {'steps': 1} 1.0000000000000002 float
+nextafter (1.0, -inf) {'steps': 1} 0.9999999999999999 float
+nextafter (0.0, 0.0) {'steps': 1} 0.0 float
+nextafter (nan, 0.0) {'steps': 1} nan float
+nextafter (-3.0, inf) {'steps': 1} -2.9999999999999996 float
+nextafter (1.0, 2.0) {'steps': 3} 1.0000000000000007 float
+nextafter (1.0, -inf) {'steps': 3} 0.9999999999999997 float
+nextafter (0.0, 0.0) {'steps': 3} 0.0 float
+nextafter (nan, 0.0) {'steps': 3} nan float
+nextafter (-3.0, inf) {'steps': 3} -2.9999999999999987 float
+nextafter (1.0, 2.0) {'steps': 1000000000000000000000000000000} 2.0 float
+nextafter (1.0, -inf) {'steps': 1000000000000000000000000000000} -inf float
+nextafter (0.0, 0.0) {'steps': 1000000000000000000000000000000} 0.0 float
+nextafter (nan, 0.0) {'steps': 1000000000000000000000000000000} nan float
+nextafter (-3.0, inf) {'steps': 1000000000000000000000000000000} inf float
+nextafter (1.0, 2.0) {'steps': 9007199254740992} 2.0 float
+nextafter (1.0, -inf) {'steps': 9007199254740992} 0.25 float
+nextafter (0.0, 0.0) {'steps': 9007199254740992} 0.0 float
+nextafter (nan, 0.0) {'steps': 9007199254740992} nan float
+nextafter (-3.0, inf) {'steps': 9007199254740992} -0.75 float
+nextafter (1.0, 2.0) {'steps': -1} ValueError steps must be a non-negative integer
+nextafter (1.0, -inf) {'steps': -1} ValueError steps must be a non-negative integer
+nextafter (0.0, 0.0) {'steps': -1} ValueError steps must be a non-negative integer
+nextafter (nan, 0.0) {'steps': -1} ValueError steps must be a non-negative integer
+nextafter (-3.0, inf) {'steps': -1} ValueError steps must be a non-negative integer
+nextafter (1.0, 2.0) {'steps': 1.5} TypeError 'float' object cannot be interpreted as an integer
+nextafter (1.0, -inf) {'steps': 1.5} TypeError 'float' object cannot be interpreted as an integer
+nextafter (0.0, 0.0) {'steps': 1.5} TypeError 'float' object cannot be interpreted as an integer
+nextafter (nan, 0.0) {'steps': 1.5} TypeError 'float' object cannot be interpreted as an integer
+nextafter (-3.0, inf) {'steps': 1.5} TypeError 'float' object cannot be interpreted as an integer
+nextafter (1.0, 2.0) {'steps': None} 1.0000000000000002 float
+nextafter (1.0, -inf) {'steps': None} 0.9999999999999999 float
+nextafter (0.0, 0.0) {'steps': None} 0.0 float
+nextafter (nan, 0.0) {'steps': None} nan float
+nextafter (-3.0, inf) {'steps': None} -2.9999999999999996 float
+nextafter (1.0, 2.0) {'steps': 'x'} TypeError 'str' object cannot be interpreted as an integer
+nextafter (1.0, -inf) {'steps': 'x'} TypeError 'str' object cannot be interpreted as an integer
+nextafter (0.0, 0.0) {'steps': 'x'} TypeError 'str' object cannot be interpreted as an integer
+nextafter (nan, 0.0) {'steps': 'x'} TypeError 'str' object cannot be interpreted as an integer
+nextafter (-3.0, inf) {'steps': 'x'} TypeError 'str' object cannot be interpreted as an integer
+nextafter (1.0, 2.0) {'steps': True} 1.0000000000000002 float
+nextafter (1.0, -inf) {'steps': True} 0.9999999999999999 float
+nextafter (0.0, 0.0) {'steps': True} 0.0 float
+nextafter (nan, 0.0) {'steps': True} nan float
+nextafter (-3.0, inf) {'steps': True} -2.9999999999999996 float
+nextafter (1.0, 2.0) {'foo': 1} TypeError nextafter() got an unexpected keyword argument 'foo'
+nextafter (1.0, 2.0, 3) {} TypeError nextafter() takes exactly 2 positional arguments (3 given)
+fma (2, 3, 4) {} 10.0 float
+fma (0.1, 10, -1) {} 5.551115123125783e-17 float
+fma (inf, 0, nan) {} nan float
+fma (inf, 0, 1) {} ValueError invalid operation in fma
+fma (inf, 1, -inf) {} ValueError invalid operation in fma
+fma (1e+308, 10, 0) {} OverflowError overflow in fma
+fma (1e+308, 10, -inf) {} -inf float
+fma (nan, 1, 1) {} nan float
+fma (1, 2) {} TypeError fma expected 3 arguments, got 2
+fma (1, 2, 'x') {} TypeError must be real number, not str
+fma (inf, 1, 1) {} inf float
+4
+120 math.integer
+prod ([1, 'a'],) {} 'a' str
+prod (['a', 2],) {} 'aa' str
+prod ([[1], 2],) {} [1, 1] list
+prod ([2, 3],) {'start': 'ab'} 'abababababab' str
+fsum ([1, 'a'],) {} TypeError must be real number, not str
+fsum ([inf, -inf],) {} ValueError -inf + inf in fsum
+fsum ([1e+308, 1e+308],) {} OverflowError intermediate overflow in fsum
+sumprod ([1, 2], [1, 'a']) {} TypeError unsupported operand type(s) for +: 'int' and 'str'
+prod ([Fraction(1, 2), 3],) {} Fraction(3, 2) Fraction
+prod ([Decimal('1.5'), 2],) {} Decimal('3.0') Decimal
+sumprod ([Fraction(1, 2)], [3]) {} Fraction(3, 2) Fraction
+fsum ([Fraction(1, 2)],) {} 0.5 float
+log (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} 921.0340371976182 float
+log2 (141246703213942603683520966701614733366889617518454111681368808585711816984270751255808912631671152637335603208431366082764203838069979338335971185726639923431051777851865399011877999645131707069373498212631323752553111215372844035950900535954860733418453405575566736801565587405464699640499050849699472357900905617571376618228216434213181520991556677126498651782204174061830939239176861341383294018240225838692725596147005144243281075275629495339093813198966735633606329691023842454125835888656873133981287240980008838073668221804264432910894030789020219440578198488267339768238872279902157420307247570510423845868872596735891805818727796435753018518086641356012851302546726823009250218328018251907340245449863183265637987862198511046362985461949587281119139907228004385942880953958816554567625296086916885774828934449941362416588675326940332561103664556982622206834474219811081872404929503481991376740379825998791411879802717583885498575115299471743469241117070230398103378615232793710290992656444842895511830355733152020804157920090041811951880456705515468349446182731742327685989277607620709525878318766488368348965015474997864119765441433356928012344111765735336393557879214937004347568208665958717764059293592887514292843557047089164876483116615691886203812997555690171892169733755224469032475078797830901321579940127337210694377283439922280274060798234786740434893458120198341101033812506720046609891160700284002100980452964039788704335302619337597862052192280371481132164147186514169090917191909376,) {} 5000.0 float
+log10 (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,) {} 400.0 float
+log (8, 2) {} 3.0 float
+log (10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 10) {} 399.99999999999994 float
+log2 (8,) {} 3.0 float
+log10 (1000,) {} 3.0 float
+pow (0, -1) {} ValueError math domain error
+pow (-8, 0.3333333333333333) {} ValueError math domain error
+hypot (3, 4, 12) {} 13.0 float
+factorial (20,) {} 2432902008176640000 int
+factorial (2.0,) {} TypeError 'float' object cannot be interpreted as an integer
+dist ((1, 2), (4, 6)) {} 5.0 float
+dist ([1, 2, 3], [4, 5, 6]) {} 5.196152422706632 float
+dist ((1,), (1, 2)) {} ValueError both points must have the same number of dimensions
+dist ((), ()) {} 0.0 float
+dist ((inf, nan), (0, 0)) {} inf float
+dist ((nan,), (0,)) {} nan float
+dist ((1, 'a'), (1, 2)) {} TypeError must be real number, not str
+dist (5, (1,)) {} TypeError 'int' object is not iterable
+dist ((1e+200,), (-1e+200,)) {} 2e+200 float
+dist ((1, 2),) {} TypeError dist expected 2 arguments, got 1
+--err--
+rc=0
+#== time_functions
+import time
+def t(f,*a,**k):
+    try: r=f(*a,**k); print(f.__name__, a, k, repr(r), type(r).__name__)
+    except BaseException as e: print(f.__name__, a, k, type(e).__name__, e)
+t(time.clock_gettime,-99); t(time.clock_gettime,'a')
+t(time.sleep,-1); t(time.sleep,'a'); t(time.sleep); t(time.sleep,float('nan')); t(time.sleep, None)
+t(time.strptime,'2020-01-02 03:04:05','%Y-%m-%d %H:%M:%S'); t(time.strptime,'x','%Y')
+t(time.gmtime,0); t(time.gmtime,1e20); t(time.gmtime,'a'); t(time.gmtime,-1); t(time.gmtime,1.9)
+t(time.struct_time,(1,2,3)); t(time.struct_time,tuple(range(9))); t(time.struct_time,5); t(time.struct_time,tuple(range(12)))
+t(time.asctime,time.gmtime(0)); t(time.strftime,'%Y-%j',time.gmtime(0)); t(time.strftime); t(time.strftime,5); t(time.mktime,(1,2)); t(time.mktime,5)
+g=time.gmtime(0); print(g.tm_zone,g.tm_gmtoff,g.n_fields,g.n_sequence_fields,g.n_unnamed_fields,g[:3],len(g),g==tuple(g),g<tuple(g),hash(g)==hash(tuple(g)),max(g))
+a=time.process_time(); time.sleep(0.05); print(time.process_time()-a<0.045)
+import os; os.environ['TZ']='EST5EDT'; time.tzset(); print(time.tzname, time.timezone, time.altzone, time.daylight, time.localtime(0))
+#-- expected
+clock_gettime (-99,) {} OSError [Errno 22] Invalid argument
+clock_gettime ('a',) {} TypeError clk_id should be integer, not str
+sleep (-1,) {} ValueError sleep length must be non-negative
+sleep ('a',) {} TypeError must be real number, not str
+sleep () {} TypeError time.sleep() takes exactly one argument (0 given)
+sleep (nan,) {} ValueError Invalid value NaN (not a number)
+sleep (None,) {} TypeError must be real number, not NoneType
+strptime ('2020-01-02 03:04:05', '%Y-%m-%d %H:%M:%S') {} time.struct_time(tm_year=2020, tm_mon=1, tm_mday=2, tm_hour=3, tm_min=4, tm_sec=5, tm_wday=3, tm_yday=2, tm_isdst=-1) struct_time
+strptime ('x', '%Y') {} ValueError time data 'x' does not match format '%Y'
+gmtime (0,) {} time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=1, tm_isdst=0) struct_time
+gmtime (1e+20,) {} OverflowError timestamp out of range for platform time_t
+gmtime ('a',) {} TypeError must be real number, not str
+gmtime (-1,) {} time.struct_time(tm_year=1969, tm_mon=12, tm_mday=31, tm_hour=23, tm_min=59, tm_sec=59, tm_wday=2, tm_yday=365, tm_isdst=0) struct_time
+gmtime (1.9,) {} time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=1, tm_wday=3, tm_yday=1, tm_isdst=0) struct_time
+struct_time ((1, 2, 3),) {} TypeError time.struct_time() takes an at least 9-sequence (3-sequence given)
+struct_time ((0, 1, 2, 3, 4, 5, 6, 7, 8),) {} time.struct_time(tm_year=0, tm_mon=1, tm_mday=2, tm_hour=3, tm_min=4, tm_sec=5, tm_wday=6, tm_yday=7, tm_isdst=8) struct_time
+struct_time (5,) {} TypeError constructor requires a sequence
+struct_time ((0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11),) {} TypeError time.struct_time() takes an at most 11-sequence (12-sequence given)
+asctime (time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=1, tm_isdst=0),) {} 'Thu Jan  1 00:00:00 1970' str
+strftime ('%Y-%j', time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=1, tm_isdst=0)) {} '1970-001' str
+strftime () {} TypeError strftime() takes at least 1 argument (0 given)
+strftime (5,) {} TypeError strftime() argument 1 must be str, not int
+mktime ((1, 2),) {} TypeError mktime(): illegal time tuple argument
+mktime (5,) {} TypeError Tuple or struct_time argument required
+UTC 0 11 9 0 (1970, 1, 1) 9 True False True 1970
+True
+('EST', 'EDT') 18000 14400 1 time.struct_time(tm_year=1969, tm_mon=12, tm_mday=31, tm_hour=19, tm_min=0, tm_sec=0, tm_wday=2, tm_yday=365, tm_isdst=0)
+--err--
+rc=0

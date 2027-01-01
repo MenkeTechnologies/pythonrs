@@ -1,0 +1,98 @@
+#== re_engine
+import re
+def t(f):
+    try: print(f())
+    except Exception as e: print(type(e).__name__, e)
+t(lambda: re.findall(r'(?=(\w\w))', 'abcd'))
+t(lambda: re.findall(r'(?<=a)b|(?<!a)c', 'abcacc'))
+t(lambda: re.sub(r'(\w)\1', r'<\1>', 'aabbcd'))
+t(lambda: re.match(r'(?=(ab))(a)', 'ab').lastindex)
+t(lambda: re.compile('(?=a)*'))
+t(lambda: re.findall(r'(?=a)*b', 'ab'))
+t(lambda: re.findall('\\012', 'a\nb'))
+t(lambda: re.findall(r'(?=k)k', 'KK\u212a', re.A|re.I))
+t(lambda: re.compile(r'x*|a').scanner('a').match())
+def sc():
+    s=re.compile(r'x*|a').scanner('a'); r=[]
+    while (m:=s.match()): r.append(m.span())
+    return r
+t(sc)
+t(lambda: re.findall(r'(a)?(?(1)b|c)', 'abcc'))
+t(lambda: re.match(r'(?P<q>[\'"]).*?(?P=q)', '"a\'b" x').group())
+t(lambda: re.findall(r'(?<=(a))b', 'ab'))
+t(lambda: re.findall(r'(?>a+)b', 'aaab'))
+t(lambda: re.findall(r'a++a', 'aaa'))
+t(lambda: re.findall(r'(?i:A)b', 'abAbAB'))
+t(lambda: re.match(r'(a|ab)(c|bcd)(d*)', 'abcd').groups())
+t(lambda: re.match(r'(?:(a)|b)*', 'ab').groups())
+t(lambda: re.match(r'((a)|(b))*', 'ab').groups())
+t(lambda: re.match(r'(a*)*', 'aab').groups())
+t(lambda: re.match(r'(a*)+', 'aab').groups())
+t(lambda: re.findall(r'(\w+) \1', 'the the cat cat', re.I))
+t(lambda: re.findall(r'(a)\1', 'aA AA', re.I))
+t(lambda: re.split(r'(?<=,)', 'a,b,c'))
+t(lambda: re.sub(r'(?<!\d)(\d{3})(?!\d)', r'[\g<1>]', '123 4567 890'))
+t(lambda: re.compile(r'(?<=a+)b'))
+t(lambda: re.findall(r'(?<!ab|cd)x', 'abx cdx efx'))
+t(lambda: re.findall(rb'(?=(..))', b'abcd'))
+t(lambda: re.findall(rb'(.)\1', b'aab\xff\xff'))
+t(lambda: re.match(r'^(?:(\d+)|(\w+))(?(1)a|b)$', '12a').groups())
+t(lambda: re.sub(r'\B(?=(\d{3})+(?!\d))', ',', '1234567'))
+t(lambda: re.findall(r'(?m)^(?!#).+$', 'a\n#b\nc'))
+t(lambda: re.findall(r'(?s)(.)(?=\1)', 'aab\n\n'))
+t(lambda: re.fullmatch(r'(?=a).*|b', 'ab'))
+t(lambda: re.findall(r'(?<=^)a|(?<=\n)b', 'a\nb'))
+t(lambda: re.findall(r'(a(?=b)|c)+', 'acab'))
+t(lambda: re.match(r'(?:(x)|(y))*?\2', 'xyy'))
+t(lambda: [m.span() for m in re.finditer(r'(?=b)|a', 'abab')])
+t(lambda: re.findall(r'\bfoo\b(?! bar)', 'foo bar foo baz'))
+t(lambda: re.findall(r'(a)|b\1', 'ab ba'))
+
+print(re.compile(r'(?<=a)b').sub('x', 'abab'), re.split(r'(?=b)', 'abab'))
+try: re.compile(r'(?<=a*)b')
+except re.error as e: print(e)
+#-- expected
+['ab', 'bc', 'cd']
+['b', 'c', 'c']
+<a><b>cd
+2
+re.compile('(?=a)*')
+['b']
+['\n']
+['K', 'K']
+<re.Match object; span=(0, 0), match=''>
+[(0, 0), (0, 1), (1, 1)]
+['a', '', '']
+"a'b"
+['a']
+['aaab']
+[]
+['ab', 'Ab']
+('a', 'bcd', '')
+('a',)
+('b', 'a', 'b')
+('',)
+('',)
+['the', 'cat']
+['a', 'A']
+['a,', 'b,', 'c']
+[123] 4567 [890]
+PatternError look-behind requires fixed-width pattern
+['x']
+[b'ab', b'bc', b'cd']
+[b'a', b'\xff']
+('12', None)
+1,234,567
+['a', 'c']
+['a', '\n']
+<re.Match object; span=(0, 2), match='ab'>
+['a', 'b']
+['a']
+<re.Match object; span=(0, 3), match='xyy'>
+[(0, 1), (1, 1), (2, 3), (3, 3)]
+['foo']
+['a', 'a']
+axax ['a', 'ba', 'b']
+look-behind requires fixed-width pattern
+--err--
+rc=0

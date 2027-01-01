@@ -1002,7 +1002,7 @@ fn build_set(items: &[Value]) -> crate::host::SetMap {
     for (i, v) in items.iter().enumerate() {
         // Futures aren't hashable by value; key by heap identity via a synthetic
         // int key so the set holds each distinct task once.
-        m.insert(crate::host::PKey::Int(i as i64), v.clone());
+        m.add(crate::host::PKey::Int(i as i64), v.clone());
     }
     m
 }

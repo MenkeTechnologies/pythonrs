@@ -275,6 +275,8 @@ pub struct Compiler {
     /// index so an uncaught exception can underline the exact sub-expression
     /// (CPython 3.11+ traceback carets). `Span::NONE` for synthetic nodes.
     node_span: Span,
+    /// The extent of the statement being lowered, when the parser recorded it.
+    stmt_span: Option<(u32, u32, u32, u32)>,
     /// The source span of the `yield`/`yield from`/`await` being lowered, from
     /// its `Expr::Spanned` wrapper; `Span::NONE` when it has none.
     suspend_span: Span,
@@ -547,8 +549,8 @@ impl Compiler {
                     sp.end_line,
                     sp.start,
                     sp.end,
-                    sp.anchor_start,
-                    sp.anchor_end,
+                    (sp.anchor_line, sp.anchor_start),
+                    (sp.anchor_end_line, sp.anchor_end),
                 )
                     .hash(&mut h);
                 sp.suppress.hash(&mut h);
@@ -622,20 +624,44 @@ impl Compiler {
         }
     }
 
-    /// Give op `idx` a statement's one-line extent as its caret span (CPython
-    /// underlines a whole `raise` statement). `span` is the parser's 1-based
-    /// `(lineno, offset, end_lineno, end_offset)`; one spread over several
-    /// lines carets nothing.
+    /// The source line of a span's line in the text that was parsed.
+    fn source_line(line: u32) -> u32 {
+        line.saturating_sub(EXPR_LINE_SHIFT.with(|s| s.get()))
+            .max(1)
+    }
+
+    /// Emit an op that can raise, positioned at the expression being lowered.
+    fn emit_here(&mut self, b: &mut ChunkBuilder, op: Op) -> usize {
+        let idx = b.emit(op, self.cur_line);
+        self.record_span(idx);
+        idx
+    }
+
+    /// Emit an op that can raise, positioned at its operand `e`.
+    fn emit_at(&mut self, b: &mut ChunkBuilder, op: Op, e: &Expr) -> usize {
+        let sp = e.span();
+        let line = if sp.is_some() {
+            Self::source_line(sp.line)
+        } else {
+            self.cur_line
+        };
+        let idx = b.emit(op, line);
+        let prev = std::mem::replace(&mut self.node_span, sp);
+        self.record_span(idx);
+        self.node_span = prev;
+        idx
+    }
+
+    /// Give op `idx` a statement's extent as its caret span (CPython underlines a
+    /// whole `raise` statement). `span` is the parser's 1-based `(lineno, offset,
+    /// end_lineno, end_offset)`.
     fn record_stmt_span(&mut self, idx: usize, span: Option<(u32, u32, u32, u32)>) {
         let Some((line, offset, end_line, end_offset)) = span else {
             return;
         };
-        if line != end_line {
-            return;
-        }
         let sp = Span {
             line,
-            end_line: line,
+            end_line,
             start: offset - 1,
             end: end_offset - 1,
             ..Span::NONE
@@ -668,6 +694,7 @@ impl Compiler {
         if s.line != 0 {
             self.cur_line = s.line;
         }
+        self.stmt_span = s.span;
         if self.debug && s.line != 0 {
             b.emit(Op::LoadInt(s.line as i64), s.line);
             b.emit(Op::CallBuiltin(ops::DBG_LINE, 1), s.line);
@@ -709,6 +736,9 @@ impl Compiler {
                 annotation,
                 value,
             } => {
+                if value.is_none() {
+                    self.compile_unassigned_target(b, target)?;
+                }
                 // In a class body, a *simple* (bare-name) annotation records
                 // `__annotations__[name] = <annotation>` so dataclass /
                 // typing.NamedTuple and `Cls.__annotations__` see the field.
@@ -938,7 +968,8 @@ impl Compiler {
                         // `import a.b.c as x` binds the LEAF submodule to `x`.
                         Some(asname) => {
                             self.strlit(b, &a.name);
-                            b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                            let op = b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                            self.record_stmt_span(op, s.span);
                             self.store_name(b, asname);
                         }
                         // `import a.b.c` imports the whole chain (each level bound
@@ -948,12 +979,14 @@ impl Compiler {
                         None => {
                             let top = a.name.split('.').next().unwrap_or(&a.name).to_string();
                             self.strlit(b, &a.name);
-                            b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                            let op = b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                            self.record_stmt_span(op, s.span);
                             if top != a.name {
                                 // Discard the leaf, import the top package for the binding.
                                 b.emit(Op::Pop, 0);
                                 self.strlit(b, &top);
-                                b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                                let op = b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                                self.record_stmt_span(op, s.span);
                             }
                             self.store_name(b, &top);
                         }
@@ -975,15 +1008,18 @@ impl Compiler {
                             b.emit(Op::LoadInt(*level as i64), line);
                             self.strlit(b, &m);
                             self.strlit(b, "*");
-                            b.emit(Op::CallBuiltin(ops::IMPORT_RELATIVE, 3), line);
-                            b.emit(Op::CallBuiltin(ops::IMPORT_STAR, 1), line);
+                            let op = b.emit(Op::CallBuiltin(ops::IMPORT_RELATIVE, 3), line);
+                            self.record_stmt_span(op, s.span);
+                            let op = b.emit(Op::CallBuiltin(ops::IMPORT_STAR, 1), line);
+                            self.record_stmt_span(op, s.span);
                             b.emit(Op::Pop, 0);
                             continue;
                         }
                         b.emit(Op::LoadInt(*level as i64), line);
                         self.strlit(b, &m);
                         self.strlit(b, &a.name);
-                        b.emit(Op::CallBuiltin(ops::IMPORT_RELATIVE, 3), line);
+                        let op = b.emit(Op::CallBuiltin(ops::IMPORT_RELATIVE, 3), line);
+                        self.record_stmt_span(op, s.span);
                         let bind = a.asname.clone().unwrap_or_else(|| a.name.clone());
                         self.store_name(b, &bind);
                         continue;
@@ -992,15 +1028,19 @@ impl Compiler {
                     // public names in one op (which leaves an `Undef` to pop).
                     if a.name == "*" {
                         self.strlit(b, &m);
-                        b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
-                        b.emit(Op::CallBuiltin(ops::IMPORT_STAR, 1), line);
+                        let op = b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                        self.record_stmt_span(op, s.span);
+                        let op = b.emit(Op::CallBuiltin(ops::IMPORT_STAR, 1), line);
+                        self.record_stmt_span(op, s.span);
                         b.emit(Op::Pop, 0);
                         continue;
                     }
                     self.strlit(b, &m);
-                    b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                    let op = b.emit(Op::CallBuiltin(ops::IMPORT, 1), line);
+                    self.record_stmt_span(op, s.span);
                     self.strlit(b, &a.name);
-                    b.emit(Op::CallBuiltin(ops::IMPORT_FROM, 2), line);
+                    let op = b.emit(Op::CallBuiltin(ops::IMPORT_FROM, 2), line);
+                    self.record_stmt_span(op, s.span);
                     let bind = a.asname.clone().unwrap_or_else(|| a.name.clone());
                     self.store_name(b, &bind);
                 }
@@ -1112,6 +1152,43 @@ impl Compiler {
         Ok(())
     }
 
+    /// `codegen_annassign` for `target: ann` without a value: nothing is
+    /// assigned, but the object of an attribute or subscript target and the index
+    /// are evaluated.
+    fn compile_unassigned_target(
+        &mut self,
+        b: &mut ChunkBuilder,
+        target: &Expr,
+    ) -> Result<(), String> {
+        let (object, index) = match target.unspanned() {
+            Expr::Attribute(object, _) => (object, None),
+            Expr::Subscript(object, index) => (object, Some(index)),
+            _ => return Ok(()),
+        };
+        self.compile_discarded(b, object)?;
+        index.map_or(Ok(()), |index| self.compile_discarded_index(b, index))
+    }
+
+    /// `codegen_check_ann_subscr`: evaluate the parts of an index one by one.
+    fn compile_discarded_index(&mut self, b: &mut ChunkBuilder, e: &Expr) -> Result<(), String> {
+        match e.unspanned() {
+            Expr::Slice { lo, hi, step } => [lo, hi, step]
+                .into_iter()
+                .flatten()
+                .try_for_each(|part| self.compile_discarded(b, part)),
+            Expr::Tuple(items) => items
+                .iter()
+                .try_for_each(|item| self.compile_discarded_index(b, item)),
+            _ => self.compile_discarded(b, e),
+        }
+    }
+
+    fn compile_discarded(&mut self, b: &mut ChunkBuilder, e: &Expr) -> Result<(), String> {
+        self.compile_expr(b, e)?;
+        b.emit(Op::Pop, 0);
+        Ok(())
+    }
+
     fn compile_delete(&mut self, b: &mut ChunkBuilder, target: &Expr) -> Result<(), String> {
         crate::stack::enter_compile()?;
         // `del a.b` / `del a[i]` raise as often as the matching stores do, and
@@ -1185,6 +1262,7 @@ impl Compiler {
         value: &Expr,
     ) -> Result<(), String> {
         let tag = Self::iop_tag(op);
+        let span = self.stmt_span;
         // Peel for structural matching; the `Name` arm still lowers the original
         // (wrapped) `target` so its load records a caret span.
         match target.unspanned() {
@@ -1207,7 +1285,8 @@ impl Compiler {
                 b.emit(Op::LoadInt(tag), 0);
                 self.compile_expr(b, target)?;
                 self.compile_expr(b, value)?;
-                b.emit(Op::CallBuiltin(ops::INPLACE, 3), self.cur_line);
+                let op = b.emit(Op::CallBuiltin(ops::INPLACE, 3), self.cur_line);
+                self.record_stmt_span(op, span);
                 self.compile_assign(b, target)?;
             }
             Expr::Attribute(recv, attr) => {
@@ -1223,7 +1302,8 @@ impl Compiler {
                 b.emit(Op::LoadInt(tag), 0);
                 self.compile_expr(b, &lval)?;
                 self.compile_expr(b, value)?;
-                b.emit(Op::CallBuiltin(ops::INPLACE, 3), self.cur_line);
+                let op = b.emit(Op::CallBuiltin(ops::INPLACE, 3), self.cur_line);
+                self.record_stmt_span(op, span);
                 self.compile_assign(b, &lval)?;
             }
             Expr::Subscript(recv, idx) => {
@@ -1245,7 +1325,8 @@ impl Compiler {
                 b.emit(Op::LoadInt(tag), 0);
                 self.compile_expr(b, &lval)?;
                 self.compile_expr(b, value)?;
-                b.emit(Op::CallBuiltin(ops::INPLACE, 3), self.cur_line);
+                let op = b.emit(Op::CallBuiltin(ops::INPLACE, 3), self.cur_line);
+                self.record_stmt_span(op, span);
                 self.compile_assign(b, &lval)?;
             }
             _ => return Err("SyntaxError: cannot assign to this expression".into()),
@@ -1256,7 +1337,7 @@ impl Compiler {
     // ── control flow ─────────────────────────────────────────────────────
     fn compile_condition(&mut self, b: &mut ChunkBuilder, e: &Expr) -> Result<(), String> {
         self.compile_expr(b, e)?;
-        b.emit(Op::CallBuiltin(ops::TRUTHY, 1), 0);
+        self.emit_at(b, Op::CallBuiltin(ops::TRUTHY, 1), e);
         Ok(())
     }
 
@@ -2289,6 +2370,7 @@ impl Compiler {
                 }
                 .into()],
                 star: false,
+                span: None,
             }],
             orelse: vec![],
             finalbody: vec![],
@@ -3082,6 +3164,7 @@ impl Compiler {
         self.emit_decorators(b, decorators)?;
         let (target, name) = (name, defined_name(name));
         let class_line = self.cur_line;
+        let class_span = self.stmt_span;
         let empty = Params::default();
         let body = self.class_body_with_dunders(body, decorators, class_line, target != name);
         self.fn_depth += 1;
@@ -3107,7 +3190,8 @@ impl Compiler {
 
         // The class statement's line: `type.__new__`'s refusals (an
         // inconsistent MRO, a duplicate base) and `__init_subclass__` raise here.
-        b.emit(Op::CallBuiltin(ops::BUILD_CLASS, 4), class_line); // -> class value
+        let op = b.emit(Op::CallBuiltin(ops::BUILD_CLASS, 4), class_line); // -> class value
+        self.record_stmt_span(op, class_span);
         self.apply_decorators(b, decorators);
         self.store_name(b, target);
         Ok(())
@@ -3195,7 +3279,7 @@ impl Compiler {
         let mut hs = Vec::new();
         for h in handlers {
             let type_chunk = match &h.typ {
-                Some(t) => Some(self.compile_expr_chunk(t)?),
+                Some(t) => Some(self.compile_caught_type(t, h)?),
                 None => None,
             };
             let hbody = self.compile_block_chunk(&h.body)?;
@@ -3237,11 +3321,21 @@ impl Compiler {
         Ok(self.finish_chunk(cb))
     }
 
-    /// Compile a single expression into a chunk leaving its value on the stack.
-    fn compile_expr_chunk(&mut self, e: &Expr) -> Result<Chunk, String> {
+    /// Compile the type an `except` clause names into a chunk leaving it on the
+    /// stack, checked.
+    fn compile_caught_type(&mut self, typ: &Expr, h: &ExceptHandler) -> Result<Chunk, String> {
         let mut cb = ChunkBuilder::new();
         self.begin_chunk();
-        self.compile_expr(&mut cb, e)?;
+        self.compile_expr(&mut cb, typ)?;
+        if h.star {
+            cb.emit(Op::LoadTrue, 0);
+        }
+        let line = h.span.map_or(self.cur_line, |s| Self::source_line(s.0));
+        let op = cb.emit(
+            Op::CallBuiltin(ops::CHECK_CATCH, 1 + u8::from(h.star)),
+            line,
+        );
+        self.record_stmt_span(op, h.span);
         Ok(self.finish_chunk(cb))
     }
 
@@ -3405,10 +3499,11 @@ impl Compiler {
             StmtKind::Try {
                 body,
                 handlers: vec![ExceptHandler {
-                    typ: Some(Expr::Name("BaseException".into())),
+                    typ: None,
                     name: Some(exc),
                     body: handler_body,
                     star: false,
+                    span: None,
                 }],
                 orelse: vec![],
                 finalbody,
@@ -3468,8 +3563,7 @@ impl Compiler {
             // its statement's: `y = a + \` / `b / c` fails on the second line.
             let prev_line = self.cur_line;
             if sp.line != 0 {
-                let shift = EXPR_LINE_SHIFT.with(|s| s.get());
-                self.cur_line = sp.line.saturating_sub(shift).max(1);
+                self.cur_line = Self::source_line(sp.line);
             }
             let r = self.compile_expr(b, inner);
             self.cur_line = prev_line;
@@ -3515,14 +3609,14 @@ impl Compiler {
                 self.name_const(b, "int");
                 self.strlit(b, &hex);
                 b.emit(Op::LoadInt(16), 0);
-                b.emit(Op::CallBuiltin(ops::CALL, 3), 0);
+                b.emit(Op::CallBuiltin(ops::CALL_INTRINSIC, 3), 0);
             }
             Expr::Complex(f) => {
                 // complex(0.0, imag)
                 self.name_const(b, "complex");
                 b.emit(Op::LoadFloat(0.0), 0);
                 b.emit(Op::LoadFloat(*f), 0);
-                b.emit(Op::CallBuiltin(ops::CALL, 3), 0);
+                b.emit(Op::CallBuiltin(ops::CALL_INTRINSIC, 3), 0);
             }
             Expr::Ellipsis => {
                 b.emit(Op::CallBuiltin(ops::ELLIPSIS, 0), 0);
@@ -3591,7 +3685,7 @@ impl Compiler {
                     // Flatten to a list, then convert to a tuple.
                     self.name_const(b, "tuple");
                     self.compile_arg_spread(b, items)?;
-                    b.emit(Op::CallBuiltin(ops::CALL, 2), 0);
+                    b.emit(Op::CallBuiltin(ops::CALL_INTRINSIC, 2), 0);
                 } else {
                     self.build_chunked(
                         b,
@@ -3860,10 +3954,7 @@ impl Compiler {
     /// to, is raised at that expression.
     fn emit_suspend(&mut self, b: &mut ChunkBuilder, op: u16, sp: Span) {
         let op = b.emit(Op::CallBuiltin(op, 1), self.cur_line);
-        // A caret is drawn on one line; an expression spanning several carries
-        // none.
-        let caret = if sp.is_one_line() { sp } else { Span::NONE };
-        let prev = std::mem::replace(&mut self.node_span, caret);
+        let prev = std::mem::replace(&mut self.node_span, sp);
         self.record_span(op);
         self.node_span = prev;
     }
@@ -4088,7 +4179,7 @@ impl Compiler {
         let mut ends = Vec::new();
         for v in &values[1..] {
             b.emit(Op::Dup, 0);
-            b.emit(Op::CallBuiltin(ops::TRUTHY, 1), 0);
+            self.emit_here(b, Op::CallBuiltin(ops::TRUTHY, 1));
             let jump = match op {
                 BoolOp::And => b.emit(Op::JumpIfFalse(0), 0),
                 BoolOp::Or => b.emit(Op::JumpIfTrue(0), 0),
@@ -4114,7 +4205,8 @@ impl Compiler {
                 self.record_span(idx);
             }
             UnOp::Not => {
-                self.compile_condition(b, e)?;
+                self.compile_expr(b, e)?;
+                self.emit_here(b, Op::CallBuiltin(ops::TRUTHY, 1));
                 b.emit(Op::LogNot, 0);
             }
             UnOp::Invert => {
@@ -4299,12 +4391,12 @@ impl Compiler {
             CmpOp::In => {
                 self.compile_expr(b, left)?;
                 self.compile_expr(b, rhs)?;
-                b.emit(Op::CallBuiltin(ops::CONTAINS, 2), 0);
+                self.emit_here(b, Op::CallBuiltin(ops::CONTAINS, 2));
             }
             CmpOp::NotIn => {
                 self.compile_expr(b, left)?;
                 self.compile_expr(b, rhs)?;
-                b.emit(Op::CallBuiltin(ops::CONTAINS, 2), 0);
+                self.emit_here(b, Op::CallBuiltin(ops::CONTAINS, 2));
                 b.emit(Op::LogNot, 0);
             }
         }
@@ -4450,30 +4542,34 @@ impl Compiler {
     /// elements: each element is `(tag, value)` where tag 1 means spread. The
     /// `BUILD_ARGS` handler flattens spreads and returns a `list`.
     fn compile_arg_spread(&mut self, b: &mut ChunkBuilder, items: &[Expr]) -> Result<(), String> {
-        self.emit_flat_build(
-            b,
-            ops::BUILD_ARGS,
-            0,
-            items.len(),
-            2,
-            |c, b, i| match &items[i] {
-                Expr::Starred(inner) => {
-                    b.emit(Op::LoadInt(1), 0);
-                    c.compile_expr(b, inner)
-                }
-                it => {
-                    b.emit(Op::LoadInt(0), 0);
-                    c.compile_expr(b, it)
-                }
-            },
-        )?;
+        let line = self.cur_line;
+        let idx =
+            self.emit_flat_build(
+                b,
+                ops::BUILD_ARGS,
+                line,
+                items.len(),
+                2,
+                |c, b, i| match &items[i] {
+                    Expr::Starred(inner) => {
+                        b.emit(Op::LoadInt(1), 0);
+                        c.compile_expr(b, inner)
+                    }
+                    it => {
+                        b.emit(Op::LoadInt(0), 0);
+                        c.compile_expr(b, it)
+                    }
+                },
+            )?;
+        self.record_span(idx);
         Ok(())
     }
 
     /// Emit the kwargs dict for a call with `name=v` and `**mapping` keywords:
     /// each entry is `(key, value)` where a `None`-key (Undef) is a `**` spread.
     fn compile_kw_spread(&mut self, b: &mut ChunkBuilder, kws: &[Keyword]) -> Result<(), String> {
-        self.emit_flat_build(b, ops::BUILD_KWARGS, 0, kws.len(), 2, |c, b, i| {
+        let line = self.cur_line;
+        let idx = self.emit_flat_build(b, ops::BUILD_KWARGS, line, kws.len(), 2, |c, b, i| {
             let kw = &kws[i];
             match &kw.name {
                 Some(n) => c.strlit(b, n),
@@ -4483,6 +4579,7 @@ impl Compiler {
             }
             c.compile_expr(b, &kw.value)
         })?;
+        self.record_span(idx);
         Ok(())
     }
 
@@ -4649,7 +4746,7 @@ impl Compiler {
         } else {
             CompRun::Sync
         };
-        self.emit_comp_call(b, "<comp>", body, &comps[0].iter, run)
+        self.emit_comp_call(b, "<comp>", body, &comps[0], run)
     }
 
     /// Build the `global`/`nonlocal` declarations for every walrus (`:=`) target
@@ -4704,7 +4801,7 @@ impl Compiler {
         } else {
             CompRun::Sync
         };
-        self.emit_comp_call(b, "<genexpr>", body, &comps[0].iter, run)
+        self.emit_comp_call(b, "<genexpr>", body, &comps[0], run)
     }
 
     /// Build the hidden comprehension/genexpr function `def name(.0): body` and
@@ -4715,7 +4812,7 @@ impl Compiler {
         b: &mut ChunkBuilder,
         name: &str,
         body: Vec<Stmt>,
-        outer_iter: &Expr,
+        outer: &Comprehension,
         run: CompRun,
     ) -> Result<(), String> {
         let params = Params {
@@ -4723,6 +4820,7 @@ impl Compiler {
             ..Params::default()
         };
         let is_async = !matches!(run, CompRun::Sync);
+        let (outer_iter, outer_is_async) = (&*outer.iter, outer.is_async);
         // An asynchronous generator expression is an async scope of its own,
         // whatever encloses it; a comprehension inherits its scope's.
         let saved_aw = self.await_scope;
@@ -4735,6 +4833,14 @@ impl Compiler {
         let def_id = def_id?;
         self.emit_make_func(b, def_id, &params)?; // [func]
         self.compile_iterable(b, outer_iter)?; // [func, iterable]
+        if !outer_is_async {
+            // `GET_ITER` runs here, before the comprehension or generator starts.
+            let get_iter = Op::CallBuiltin(ops::GETITER, 1);
+            match name {
+                "<genexpr>" => self.emit_here(b, get_iter),
+                _ => self.emit_at(b, get_iter, outer_iter),
+            };
+        }
         b.emit(Op::CallBuiltin(ops::CALL_VALUE, 2), 0); // [result|coroutine]
         if matches!(run, CompRun::Awaited) {
             // The hidden coroutine is awaited in the enclosing async scope.

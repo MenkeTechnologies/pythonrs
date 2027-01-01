@@ -1,36 +1,33 @@
 //! The regex engine behind `re`.
 //!
-//! Two engines, one API. `regex` is a finite-automaton matcher with linear-time
-//! guarantees and no backtracking — which is exactly why it cannot do look-around
-//! or backreferences. Python's `re` has both, and the stdlib uses them: the number
-//! grammars in `_pydecimal` and `fractions` are written with `(?=\d|\.\d)`, so
-//! `import decimal` failed outright on a lookahead-free engine.
+//! [`crate::sre_parse`] parses a pattern as CPython does, and two matchers run
+//! the tree it gives:
 //!
-//! So: compile with `regex` first and keep its speed for the overwhelming majority
-//! of patterns; fall back to `fancy_regex` (a backtracking engine layered over the
-//! same crate) only for the patterns `regex` rejects. The fallback is per-pattern
-//! and decided once, at compile time — matching never pays for the check.
+//! * [`crate::sre`], a backtracking matcher that is `_sre` operator for
+//!   operator. It takes every pattern.
+//! * the `regex-automata` crate's finite automata, which never backtrack. A
+//!   pattern goes there only when `automaton_spelling` can write it in the
+//!   crate's syntax with the same meaning, so which one ran cannot be seen.
 
-/// A compiled pattern: the engine that took it, plus the pattern-text position
-/// of every capture group's closing paren (see [`PyRegex::last_closed_group`]).
+use crate::sre::{self, Found, Mode, Program};
+use crate::sre_parse::{At, Node, Parsed, RepeatKind, FLAG_UNICODE, MAXREPEAT};
+use regex_automata::{meta, Anchored, Input};
+use std::cell::OnceCell;
+use std::fmt::Write;
+
+/// A compiled pattern.
 pub struct PyRegex {
-    engine: Engine,
-    /// `closes[g]` is the char index of group `g`'s `)` in the compiled
-    /// pattern; index 0 (the whole match) is unused.
-    closes: Vec<usize>,
-    /// The pattern text this was compiled from, kept to build the
-    /// full-match variant on demand.
-    source: String,
-    /// `(?:source)\z`, built the first time `fullmatch` needs it; `None` when
-    /// that spelling does not compile (then `fullmatch` falls back to the
-    /// plain engine and an end check).
-    full: std::sync::OnceLock<Option<Engine>>,
+    parsed: Parsed,
+    automaton: Option<Automaton>,
+    /// Compiled the first time a match needs it: always, when there is no
+    /// automaton.
+    program: OnceCell<Program>,
 }
 
-/// Whichever engine could take the pattern.
-enum Engine {
-    Fast(regex::Regex),
-    Fancy(fancy_regex::Regex),
+struct Automaton {
+    re: meta::Regex,
+    /// The capture groups in the order their `)` come in the pattern.
+    closes: Vec<usize>,
 }
 
 /// The capture spans of one match: byte `(start, end)` per group, `None` for a
@@ -39,7 +36,7 @@ pub type Spans = Vec<Option<(usize, usize)>>;
 
 // ── the byte/codepoint boundary ─────────────────────────────────────────────
 //
-// Both engines index a `&str` by BYTE, and every span, slice and `pos` inside
+// Both matchers index a `&str` by BYTE, and every span, slice and `pos` inside
 // this crate's `re` implementation is a byte offset — which is what the slicing
 // needs. CPython's `re` indexes a `str` by CODEPOINT: `re.search('b', 'éb')`
 // reports `span() == (1, 2)`, not `(2, 3)`.
@@ -77,296 +74,187 @@ pub fn byte_index_of(text: &str, ch: usize) -> usize {
 }
 
 impl PyRegex {
-    /// Compile `pattern`, preferring the non-backtracking engine. If `regex`
-    /// rejects it, retry on `fancy_regex`; if that fails too, report the FIRST
-    /// error — the fast engine's message describes the pattern the caller wrote,
-    /// while the fallback's would describe a construct it also could not parse.
-    pub fn new(pattern: &str) -> Result<Self, String> {
-        let engine = match regex::Regex::new(pattern) {
-            Ok(re) => Engine::Fast(re),
-            Err(fast_err) => match fancy_regex::Regex::new(&fancy_spelling(pattern)) {
-                Ok(re) => Engine::Fancy(re),
-                Err(_) => return Err(last_line(&fast_err.to_string())),
-            },
-        };
-        Ok(PyRegex {
-            engine,
-            closes: group_closes(pattern),
-            source: pattern.to_string(),
-            full: std::sync::OnceLock::new(),
-        })
+    pub fn new(parsed: Parsed) -> Self {
+        PyRegex {
+            automaton: Automaton::new(&parsed),
+            program: OnceCell::new(),
+            parsed,
+        }
     }
 
-    /// Number of capture groups plus one (group 0, the whole match).
-    pub fn captures_len(&self) -> usize {
-        match &self.engine {
-            Engine::Fast(re) => re.captures_len(),
-            Engine::Fancy(re) => re.captures_len(),
-        }
+    /// `Pattern.groups`: the number of capture groups, not counting group 0.
+    pub fn groups(&self) -> usize {
+        self.parsed.groups
     }
 
     /// `(name, index)` for each named group, in pattern order.
-    pub fn named_groups(&self) -> Vec<(String, usize)> {
-        match &self.engine {
-            Engine::Fast(re) => named_from(re.capture_names()),
-            Engine::Fancy(re) => named_from(re.capture_names()),
-        }
+    pub fn named_groups(&self) -> &[(String, usize)] {
+        &self.parsed.names
     }
 
-    /// Spans of the leftmost match starting at or after byte `start`, searched
+    /// The first match at or after byte `start` that satisfies `mode`, searched
     /// with ALL of `text` in view. That is what CPython's `pos` argument means:
     /// `^`, `\b` and look-behind still see the characters before `start`, so
     /// `re.compile('^a').search('ba', 1)` is `None` where searching the slice
     /// `'a'` would have matched.
-    pub fn captures_at(&self, text: &str, start: usize) -> Option<Spans> {
-        let n = self.captures_len();
-        match &self.engine {
-            Engine::Fast(re) => re.captures_at(text, start).map(|c| collect_spans(&c, n)),
-            // A backtracking match can fail at runtime (catastrophic backtracking
-            // hits the step limit); treat that as "no match" rather than a panic.
-            Engine::Fancy(re) => re
-                .captures_from_pos(text, start)
-                .ok()
-                .flatten()
-                .map(|c| collect_fancy_spans(&c, n)),
-        }
-    }
-
-    /// Spans of a match that starts at or after `start` AND ends at the end of
-    /// `text` — `fullmatch`. The pattern is run as `(?:pattern)\z` so the
-    /// engine backtracks into whichever alternative or repeat count reaches
-    /// the end, instead of reporting only its preferred match.
-    pub fn captures_full(&self, text: &str, start: usize) -> Option<Spans> {
-        let full = self.full.get_or_init(|| {
-            let anchored = format!("(?:{})\\z", self.source);
-            match &self.engine {
-                Engine::Fast(_) => regex::Regex::new(&anchored).ok().map(Engine::Fast),
-                Engine::Fancy(_) => fancy_regex::Regex::new(&fancy_spelling(&anchored))
-                    .ok()
-                    .map(Engine::Fancy),
+    pub fn find(&self, text: &str, start: usize, mode: Mode) -> Option<Found> {
+        match &self.automaton {
+            // An automaton's match is the one preferred match; asking for another
+            // takes backtracking.
+            Some(automaton) if !mode.full && !mode.must_advance => {
+                automaton.find(text, start, mode.anchored)
             }
-        });
-        let n = self.captures_len();
-        match full.as_ref().unwrap_or(&self.engine) {
-            Engine::Fast(re) => re.captures_at(text, start).map(|c| collect_spans(&c, n)),
-            Engine::Fancy(re) => re
-                .captures_from_pos(text, start)
-                .ok()
-                .flatten()
-                .map(|c| collect_fancy_spans(&c, n)),
+            _ => self
+                .program
+                .get_or_init(|| {
+                    sre::compile(&self.parsed.tree, self.parsed.groups, self.parsed.flags)
+                })
+                .find(text, start, mode),
         }
-        .filter(|sp| {
-            full.is_some() || sp.first().copied().flatten().map(|(_, e)| e) == Some(text.len())
-        })
     }
 
-    /// One step of a left-to-right scan: the leftmost match at or after byte
-    /// `pos`, under CPython's (3.7+) rule for empty matches — the one
-    /// `findall`, `finditer`, `sub`, `split` and the `scanner` object all share
-    /// in `_sre.c`. `must_advance` is `_sre.c`'s flag of that name, set when
-    /// the previous match was EMPTY: the next one may then not be empty at the
-    /// same position. After a NON-empty match an empty one may sit right where
-    /// it ended, which both engines' own iterators refuse, so
-    /// `re.sub('x*', '-', 'abxd')` gave `-a-b-d-` where CPython gives `-a-b--d-`.
-    pub fn search_from(&self, text: &str, pos: usize, must_advance: bool) -> Option<Spans> {
-        let spans = self.captures_at(text, pos)?;
-        let (s, e) = spans.first().copied().flatten()?;
-        if !(must_advance && s == pos && e == pos) {
-            return Some(spans);
-        }
-        // The engines cannot be asked for "a match that is not empty here", so
-        // resume one character on — the same stand-in their own iterators use.
-        let next = pos + text[pos..].chars().next()?.len_utf8();
-        self.captures_at(text, next)
-    }
-
-    /// Spans of every non-overlapping match, left to right (see
-    /// [`PyRegex::search_from`] for the empty-match rule).
-    pub fn all_captures(&self, text: &str) -> Vec<Spans> {
+    /// Every non-overlapping match, left to right, as `findall`, `finditer`,
+    /// `sub`, `split` and the `scanner` object all step through them: an empty
+    /// match may follow a non-empty one where it ended, and after an empty match
+    /// the next may not be empty at the same place.
+    pub fn all_matches(&self, text: &str) -> Vec<Found> {
         let mut out = Vec::new();
-        let mut pos = 0usize;
-        let mut must_advance = false;
-        while pos <= text.len() {
-            let Some(spans) = self.search_from(text, pos, must_advance) else {
-                break;
-            };
-            let Some((s, e)) = spans.first().copied().flatten() else {
-                break;
-            };
-            must_advance = s == e;
+        let mut pos = 0;
+        let mut mode = Mode::default();
+        while let Some(found) = self.find(text, pos, mode) {
+            let Some((s, e)) = found.spans[0] else { break };
+            mode.must_advance = s == e;
             pos = e;
-            out.push(spans);
+            out.push(found);
         }
         out
     }
+}
 
-    /// `Match.lastindex`: the capture group that CLOSED last in the match, or
-    /// `None` when no group took part.
-    ///
-    /// `_sre.c` records it as the match runs — every time a group's closing
-    /// mark is set, that group becomes `lastindex` — so for nested groups the
-    /// OUTER one wins (`re.match('((a)b)', 'ab').lastindex` is 1, not 2): the
-    /// inner group closes first. Neither engine reports the order in which
-    /// groups closed, so it is reconstructed from the result: a group that
-    /// ends later closed later, and between groups that end at the same
-    /// position the one whose `)` comes later in the pattern closed later
-    /// (an enclosing group's `)` follows every `)` nested inside it, and of two
-    /// sibling groups the second closes second). That reconstruction is exact
-    /// for a match that moves forward through the subject; a group closed
-    /// inside a look-ahead is the case it cannot see, since the look-ahead
-    /// reaches past positions the match closes later groups at.
-    pub fn last_closed_group(&self, spans: &Spans) -> Option<usize> {
-        spans
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter_map(|(g, span)| span.map(|(_, end)| (end, self.closes.get(g).copied(), g)))
-            .max()
-            .map(|(_, _, g)| g)
+impl Automaton {
+    fn new(parsed: &Parsed) -> Option<Self> {
+        let mut spelling = String::new();
+        let mut closes = Vec::new();
+        automaton_spelling(&parsed.tree, parsed.flags, &mut spelling, &mut closes)?;
+        // Too large for the crate's size limit is the one error left.
+        let re = meta::Regex::new(&spelling).ok()?;
+        Some(Automaton { re, closes })
+    }
+
+    fn find(&self, text: &str, start: usize, anchored: bool) -> Option<Found> {
+        let mut caps = self.re.create_captures();
+        let anchored = if anchored {
+            Anchored::Yes
+        } else {
+            Anchored::No
+        };
+        let input = Input::new(text).range(start..).anchored(anchored);
+        self.re.search_captures(&input, &mut caps);
+        caps.is_match().then(|| {
+            let spans: Spans = (0..caps.group_len())
+                .map(|g| caps.get_group(g).map(|m| (m.start, m.end)))
+                .collect();
+            let lastindex = self.last_closed(&spans);
+            Found { spans, lastindex }
+        })
+    }
+
+    /// `Match.lastindex`: the group that closed last. The automaton does not
+    /// report the order, but it follows from the spans: a match only moves
+    /// forward, so a group that ends later closed later, and of two that end at
+    /// one place the one whose `)` comes later in the pattern did.
+    fn last_closed(&self, spans: &Spans) -> Option<usize> {
+        let ends = self.closes.iter().filter_map(|&g| Some((spans[g]?.1, g)));
+        ends.max_by_key(|&(end, _)| end).map(|(_, g)| g)
     }
 }
 
-/// The char index of each capture group's closing `)` in an engine pattern,
-/// indexed by group number (index 0, the whole match, holds 0).
+/// Write `p` under `flags` in the crate's syntax, listing its groups in the
+/// order they close. `None` if the crate cannot express it, or gives it another
+/// meaning:
 ///
-/// Group numbers are assigned the way both engines and CPython assign them:
-/// by the position of the OPENING paren, counting only capturing groups — a
-/// bare `(`, `(?P<name>` or `(?<name>`. Everything that cannot open a group is
-/// stepped over: a backslash escape, a character class (including a class
-/// nested inside one, which the crate's syntax allows), a `(?#…)` comment and,
-/// while the `x` flag is on, a `#` comment running to the end of the line.
-fn group_closes(pattern: &str) -> Vec<usize> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut closes = vec![0];
-    // One entry per open paren: the capture group it opened (if any) and the
-    // verbose state to restore when it closes, so `(?x:…)` stays scoped.
-    let mut open: Vec<(Option<usize>, bool)> = Vec::new();
-    let mut verbose = false;
-    let mut class_depth = 0usize;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '\\' => i += 1,
-            '[' => {
-                class_depth += 1;
-                // A `]` right after the open (or after `^`) is a member.
-                if chars.get(i + 1) == Some(&'^') {
-                    i += 1;
-                }
-                if chars.get(i + 1) == Some(&']') {
-                    i += 1;
-                }
-            }
-            ']' if class_depth > 0 => class_depth -= 1,
-            _ if class_depth > 0 => {}
-            '#' if verbose => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '(' if chars.get(i + 1) == Some(&'?') => {
-                let rest: String = chars[i + 2..].iter().take(3).collect();
-                if rest.starts_with('#') {
-                    while i < chars.len() && chars[i] != ')' {
-                        i += 1;
-                    }
-                } else if rest.starts_with("P<")
-                    || (rest.starts_with('<') && !rest[1..].starts_with(['=', '!']))
-                {
-                    closes.push(0);
-                    open.push((Some(closes.len() - 1), verbose));
-                } else {
-                    // An inline-flag group: `(?x)` turns the flag on for the rest
-                    // of the enclosing group, `(?x:…)` only inside its own.
-                    let flags: String = chars[i + 2..]
-                        .iter()
-                        .take_while(|ch| ch.is_ascii_alphabetic() || **ch == '-')
-                        .collect();
-                    let after = chars.get(i + 2 + flags.chars().count());
-                    let sets_x = flags.split('-').next().is_some_and(|on| on.contains('x'));
-                    let clears_x = flags.split('-').nth(1).is_some_and(|off| off.contains('x'));
-                    let flagged = (verbose || sets_x) && !clears_x;
-                    if after == Some(&')') {
-                        // Applies to the enclosing group from here on; the paren
-                        // itself opens and closes nothing.
-                        verbose = flagged;
-                        i += 2 + flags.chars().count();
-                    } else {
-                        open.push((None, verbose));
-                        if after == Some(&':') {
-                            verbose = flagged;
-                        }
-                    }
-                }
-            }
-            '(' => {
-                closes.push(0);
-                open.push((Some(closes.len() - 1), verbose));
-            }
-            ')' => {
-                if let Some((group, outer_verbose)) = open.pop() {
-                    if let Some(g) = group {
-                        closes[g] = i;
-                    }
-                    verbose = outer_verbose;
-                }
-            }
-            _ => {}
+/// * look-around, back-references, conditionals, atomic groups and possessive
+///   repeats, and `$` before a final newline, which is a look-ahead;
+/// * a repeat of something that can match nothing, where `_sre` and an automaton
+///   stop after a different empty iteration;
+/// * `\b` in a Unicode pattern: the crate's word characters include combining
+///   marks, CPython's do not.
+fn automaton_spelling(
+    p: &[Node],
+    flags: i64,
+    out: &mut String,
+    closes: &mut Vec<usize>,
+) -> Option<()> {
+    for node in p {
+        if let Some(set) = sre::char_set(node, flags) {
+            set.spell(out);
+            continue;
         }
-        i += 1;
+        match node {
+            Node::At(at) => out.push_str(match at {
+                At::Beginning if flags & sre::FLAG_MULTILINE != 0 => r"(?m:^)",
+                At::Beginning | At::BeginningString => r"\A",
+                At::End if flags & sre::FLAG_MULTILINE != 0 => r"(?m:$)",
+                At::EndString => r"\z",
+                At::Boundary if flags & FLAG_UNICODE == 0 => r"(?-u:\b)",
+                At::NonBoundary if flags & FLAG_UNICODE == 0 => r"(?-u:\B)",
+                _ => return None,
+            }),
+            Node::Repeat {
+                min,
+                max,
+                kind,
+                item,
+            } => {
+                if *kind == RepeatKind::Possessive || can_be_empty(item) {
+                    return None;
+                }
+                out.push_str("(?:");
+                automaton_spelling(item, flags, out, closes)?;
+                write!(out, "){{{min},").ok()?;
+                if *max != MAXREPEAT {
+                    write!(out, "{max}").ok()?;
+                }
+                out.push('}');
+                if *kind == RepeatKind::Lazy {
+                    out.push('?');
+                }
+            }
+            Node::Group {
+                group,
+                add_flags,
+                del_flags,
+                p,
+            } => {
+                out.push_str(if group.is_some() { "(" } else { "(?:" });
+                let flags = sre::combine_flags(flags, *add_flags, *del_flags);
+                automaton_spelling(p, flags, out, closes)?;
+                out.push(')');
+                closes.extend(group);
+            }
+            Node::Branch(items) => {
+                out.push_str("(?:");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push('|');
+                    }
+                    automaton_spelling(item, flags, out, closes)?;
+                }
+                out.push(')');
+            }
+            _ => return None,
+        }
     }
-    closes
+    Some(())
 }
 
-/// The pattern as `fancy_regex` must be given it. The ASCII rewrite in
-/// `builtins.rs` spells `re.ASCII`'s word boundaries as the crate's
-/// `(?-u:\b)`/`(?-u:\B)`, and `fancy_regex` cannot turn Unicode off, so for
-/// it they become the equivalent look-around over the ASCII word class.
-/// Python has no `(?-u:` syntax, so these sequences come only from that
-/// rewrite.
-fn fancy_spelling(pattern: &str) -> std::borrow::Cow<'_, str> {
-    if !pattern.contains("(?-u:") {
-        return std::borrow::Cow::Borrowed(pattern);
-    }
-    const W: &str = "[0-9A-Za-z_]";
-    let boundary = format!("(?:(?<={W})(?!{W})|(?<!{W})(?={W}))");
-    let not_boundary = format!("(?:(?<={W})(?={W})|(?<!{W})(?!{W}))");
-    let mut spelled = pattern
-        .replace("(?-u:\\b)", &boundary)
-        .replace("(?-u:\\B)", &not_boundary);
-    // The `re.ASCII` spelling of a `k`/`s` literal: the plain letter, whose
-    // case folding here is the crate's Unicode one.
-    for letter in ["k", "K", "s", "S"] {
-        spelled = spelled.replace(&format!("(?-u:{letter})"), letter);
-    }
-    std::borrow::Cow::Owned(spelled)
-}
-
-fn named_from<'a>(names: impl Iterator<Item = Option<&'a str>>) -> Vec<(String, usize)> {
-    names
-        .enumerate()
-        .filter_map(|(i, n)| n.map(|n| (n.to_string(), i)))
-        .collect()
-}
-
-fn collect_spans(caps: &regex::Captures<'_>, n: usize) -> Spans {
-    (0..n)
-        .map(|i| caps.get(i).map(|m| (m.start(), m.end())))
-        .collect()
-}
-
-fn collect_fancy_spans(caps: &fancy_regex::Captures<'_>, n: usize) -> Spans {
-    (0..n)
-        .map(|i| caps.get(i).map(|m| (m.start(), m.end())))
-        .collect()
-}
-
-/// The `regex` crate's errors are multi-line diagrams; `re.error` is one line.
-fn last_line(msg: &str) -> String {
-    msg.lines()
-        .last()
-        .unwrap_or("bad pattern")
-        .trim()
-        .to_string()
+/// Whether `p` can match the empty string, for the nodes an automaton takes.
+fn can_be_empty(p: &[Node]) -> bool {
+    p.iter().all(|node| match node {
+        Node::Any | Node::Literal(_) | Node::In { .. } => false,
+        Node::Repeat { min, item, .. } => *min == 0 || can_be_empty(item),
+        Node::Group { p, .. } => can_be_empty(p),
+        Node::Branch(items) => items.iter().any(|item| can_be_empty(item)),
+        _ => true,
+    })
 }

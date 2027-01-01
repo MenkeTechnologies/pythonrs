@@ -490,7 +490,6 @@ impl PyHost {
             PyObj::List(items)
             | PyObj::Tuple(items)
             | PyObj::Union { args: items }
-            | PyObj::StructTime { fields: items }
             | PyObj::CsvReader { rows: items, .. }
             | PyObj::Exception { args: items, .. }
             | PyObj::Zip { sources: items, .. }
@@ -506,7 +505,7 @@ impl PyHost {
                 }
             }
             PyObj::Set(s) | PyObj::Frozenset(s) => {
-                for (k, v) in s {
+                for (k, v) in s.iter() {
                     m.key(k);
                     m.value(v);
                 }
@@ -709,7 +708,6 @@ impl PyHost {
         let live = |id: &u32| marks.get(*id);
         self.dict_meta.retain(|id, _| live(id));
         self.nt_meta.retain(|id, _| live(id));
-        self.set_start.retain(|id, _| live(id));
         self.exc_links.retain(|id, _| live(id));
         self.exc_tb.retain(|id, _| live(id));
         self.eg_split_root.retain(|id, _| live(id));

@@ -6,7 +6,9 @@
 
 use crate::excgroup;
 use crate::host::{self, ops, with_host, DictMap, Instance, IterKind, PKey, PyObj, SetMap};
+use crate::stdlib::pymath;
 use fusevm::{NumOp, Value, VM};
+use unicode_general_category::{get_general_category, GeneralCategory};
 
 /// Register every pythonrs builtin id on a VM.
 pub fn install(vm: &mut VM) {
@@ -43,6 +45,8 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(ops::CALL_LOADED, b_call_loaded);
     vm.register_builtin(ops::CALL_LOADED_KW, b_call_loaded_kw);
     vm.register_builtin(ops::GETFREE, b_getfree);
+    vm.register_builtin(ops::CALL_INTRINSIC, b_call_intrinsic);
+    vm.register_builtin(ops::CHECK_CATCH, b_check_catch);
     vm.register_builtin(ops::CALL_VALUE, b_call_value);
     vm.register_builtin(ops::CALL_VALUE_KW, b_call_value_kw);
     vm.register_builtin(ops::TRUTHY, b_truthy);
@@ -1153,20 +1157,30 @@ fn b_mktuple(vm: &mut VM, argc: u8) -> Value {
 
 fn b_mkset(vm: &mut VM, argc: u8) -> Value {
     let items = pop_n(vm, argc as usize);
-    let mut set: SetMap = SetMap::default();
-    for it in items {
-        // Instance elements resolve their key (running `__hash__`, collapsing a
-        // value-equal earlier element) before the borrowed `to_key`.
-        let cands = with_host(|h| host::set_local_candidates(h, &set));
-        let key = host::with_instance_key(&it, host::KeyRole::Set, &cands, || {
-            with_host(|h| h.to_key(&it))
-        });
-        match key {
-            Ok(k) => host::set_put(&mut set, k, it),
-            Err(e) => return abort(vm, e),
-        }
+    match collect_set(SetMap::default(), items) {
+        Ok(set) => with_host(|h| h.new_set(set)),
+        Err(e) => abort(vm, e),
     }
-    with_host(|h| h.new_set(set))
+}
+
+/// `items` added to `set` one by one. A user-hashed element resolves its key
+/// (running `__hash__`, collapsing onto a value-equal element already there)
+/// before the borrowed `to_key`.
+fn collect_set(mut set: SetMap, items: Vec<Value>) -> Result<SetMap, String> {
+    for item in items {
+        let cands = with_host(|h| {
+            if h.key_cannot_collapse(&item) {
+                Vec::new()
+            } else {
+                host::set_local_candidates(h, &set)
+            }
+        });
+        let key = host::with_instance_key(&item, host::KeyRole::Set, &cands, || {
+            with_host(|h| h.to_key(&item))
+        })?;
+        set.add(key, item);
+    }
+    Ok(set)
 }
 
 /// A constant set display (`{1, 2, 3, 10, 20}`). CPython folds it to `BUILD_SET 0;
@@ -1175,16 +1189,7 @@ fn b_mkset(vm: &mut VM, argc: u8) -> Value {
 fn b_mkset_const(vm: &mut VM, argc: u8) -> Value {
     let display = b_mkset(vm, argc);
     with_host(|h| {
-        if let Some((folded, start)) = h.set_layout_of(&display) {
-            let empty = SetMap::default();
-            let n = folded.len();
-            h.set_relayout_after_merge(
-                &display,
-                (&empty, host::SET_MINSIZE),
-                n,
-                Some((&folded, start)),
-            );
-        }
+        h.with_set_mut(&display, |_, folded| *folded = folded.copied());
     });
     display
 }
@@ -1240,25 +1245,11 @@ fn b_extend_tuple(vm: &mut VM, argc: u8) -> Value {
 fn b_extend_set(vm: &mut VM, argc: u8) -> Value {
     let mut items = pop_n(vm, argc as usize);
     let acc = items.remove(0);
-    let mut set: SetMap = with_host(|h| match h.get(&acc) {
-        Some(PyObj::Set(s)) => s.clone(),
-        _ => Default::default(),
-    });
-    for it in items {
-        let cands = with_host(|h| host::set_local_candidates(h, &set));
-        let key = host::with_instance_key(&it, host::KeyRole::Set, &cands, || {
-            with_host(|h| h.to_key(&it))
-        });
-        match key {
-            Ok(k) => host::set_put(&mut set, k, it),
-            Err(e) => return abort(vm, e),
-        }
-    }
-    with_host(|h| {
-        if let Some(PyObj::Set(s)) = h.get_mut(&acc) {
-            *s = set;
-        }
-    });
+    let set = with_host(|h| h.with_set_mut(&acc, |_, s| std::mem::take(s)));
+    match collect_set(set.unwrap_or_default(), items) {
+        Ok(set) => with_host(|h| h.with_set_mut(&acc, |_, s| *s = set)),
+        Err(e) => return abort(vm, e),
+    };
     acc
 }
 
@@ -1317,6 +1308,15 @@ fn b_call(vm: &mut VM, argc: u8) -> Value {
     let mut args = pop_n(vm, argc as usize);
     let name = sval(&args.remove(0));
     let r = host::call_named(&name, args, vec![]);
+    finish(vm, r)
+}
+
+/// A call the language makes, not the program (`(1, *xs)`, a complex literal):
+/// rebinding `tuple` or `complex` does not affect it.
+fn b_call_intrinsic(vm: &mut VM, argc: u8) -> Value {
+    let mut args = pop_n(vm, argc as usize);
+    let name = sval(&args.remove(0));
+    let r = call_builtin_function(&name, args, vec![]);
     finish(vm, r)
 }
 
@@ -1404,13 +1404,14 @@ fn abort_at_callee(vm: &mut VM, e: String) -> Value {
     if let Some(&line) = vm.chunk.lines.get(idx) {
         if line != 0 {
             let mut span = crate::host::lookup_position(vm.chunk.op_hash, idx);
-            // A call spanning lines ends before its anchor begins, so the
-            // anchor start is the test, not `has_anchor`.
-            if span.anchor_start > span.start {
-                span.end = span.anchor_start;
-                span.anchor_start = 0;
-                span.anchor_end = 0;
-                span.suppress = false;
+            if span.has_anchor() {
+                span = crate::ast::Span {
+                    line: span.line,
+                    start: span.start,
+                    end_line: span.anchor_line,
+                    end: span.anchor_start,
+                    ..crate::ast::Span::NONE
+                };
             }
             with_host(|h| h.set_cur_line_span(line, span));
         }
@@ -2731,8 +2732,13 @@ pub fn contains_value(container: Value, item: Value) -> Result<bool, String> {
             Err(e) => Err(e),
         };
     }
-    // A generator is consumed to test membership (no host borrow held).
-    if with_host(|h| matches!(h.get(&container), Some(PyObj::Generator { .. }))) {
+    // A generator is consumed to test membership (no host borrow held), and a
+    // range compares what is not an exact integer with each element.
+    if with_host(|h| match h.get(&container) {
+        Some(PyObj::Generator { .. }) => true,
+        Some(PyObj::Range { .. } | PyObj::BigRange { .. }) => !is_exact_int(h, &item),
+        _ => false,
+    }) {
         return iter_membership(&container, &item);
     }
     // A list/tuple whose membership may hit a user `__eq__` (the searched item or
@@ -3930,56 +3936,26 @@ fn inplace_builtin(tag: i64, a: &Value, b: &Value) -> Option<Result<Value, Strin
             Err(e) => return Some(Err(e)),
         };
         let b = aligned.as_ref().unwrap_or(b);
-        let y = match with_host(|h| h.setmap_of(b)) {
-            Some(y) => y,
-            None => return Some(Err(unsupported_operand(iop_symbol(tag), a, b))),
-        };
-        if tag == iop::BITAND && with_host(|h| h.set_intersection_update(a, b)) {
-            return Some(Ok(a.clone()));
+        // A dict view answers the operator itself, with a new set.
+        if set_view_kind(b).is_some() {
+            return None;
         }
-        // `s ^= t` walks `t` in ITERATION order, discarding or adding each element.
-        let y: SetMap = match with_host(|h| h.set_entries_in_order(b)) {
-            Some(entries) if tag == iop::BITXOR => entries.into_iter().collect(),
-            _ => y,
-        };
-        // `s |= t` is `set_update_internal(s, t)`: a presized set-to-set merge.
-        let merge = match tag {
-            iop::BITOR => set_merge_source(b).map(|m| (m, with_host(|h| h.set_layout_of(a)))),
-            _ => None,
-        };
+        if with_host(|h| h.setlike(b).is_none()) {
+            return Some(Err(unsupported_operand(iop_symbol(tag), a, b)));
+        }
+        let itself = same_object(a, b);
         with_host(|h| {
-            if let Some(PyObj::Set(x)) = h.get_mut(a) {
-                match tag {
-                    iop::BITOR => {
-                        for (k, v) in y {
-                            x.entry(k).or_insert(v);
-                        }
-                    }
-                    iop::BITAND => {
-                        x.retain(|k, _| y.contains_key(k));
-                    }
-                    iop::SUB => {
-                        x.retain(|k, _| !y.contains_key(k));
-                    }
-                    _ => {
-                        // symmetric difference: drop shared keys, add b-only keys
-                        // (x-only keys stay untouched).
-                        for (k, v) in y {
-                            if x.contains_key(&k) {
-                                x.shift_remove(&k);
-                            } else {
-                                x.insert(k, v);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        if let Some(((incoming, src), Some(before))) = merge {
-            with_host(|h| {
-                h.set_relayout_after_merge(a, (&before.0, before.1), incoming, src_ref(&src))
+            let Some(y) = h.setlike(b).cloned() else {
+                return;
+            };
+            h.with_set_mut(a, |_, x| match tag {
+                iop::BITOR => x.merge(&y),
+                iop::BITAND => x.take_body(x.intersection(&y)),
+                _ if itself => x.clear(),
+                iop::SUB => x.discard_all(y.keys()),
+                _ => x.symmetric_difference_update(&y),
             });
-        }
+        });
         return Some(Ok(a.clone()));
     }
     None
@@ -4631,6 +4607,23 @@ fn b_unpack(vm: &mut VM, _: u8) -> Value {
 
 // ── try/except/finally ───────────────────────────────────────────────────────
 
+/// Put the running frame back at a position it was at before.
+fn move_to(h: &mut host::PyHost, position: Option<(u32, crate::ast::Span)>) {
+    if let Some((line, span)) = position {
+        h.set_cur_line_span(line, span);
+    }
+}
+
+/// `CHECK_EXC_MATCH` / `CHECK_EG_MATCH`: whether an `except` (`except*` with a
+/// second operand) clause can name this type.
+fn b_check_catch(vm: &mut VM, argc: u8) -> Value {
+    let typ = pop_n(vm, argc as usize).remove(0);
+    match with_host(|h| excgroup::check_catchable(h, &typ, argc > 1)) {
+        Ok(()) => typ,
+        Err(e) => abort(vm, e),
+    }
+}
+
 fn b_try(vm: &mut VM, _: u8) -> Value {
     let id = match vm.pop() {
         Value::Int(n) => n as usize,
@@ -4681,16 +4674,31 @@ fn b_try(vm: &mut VM, _: u8) -> Value {
                 handled_star = true;
             }
             let mut handled = handled_star;
+            let caught_at = with_host(|h| h.cur_line_span());
             for hd in td.handlers.iter().filter(|_| !handled_star) {
                 let (type_chunk, bind, hbody) = (&hd.typ, &hd.name, &hd.body);
                 let matches = match type_chunk {
-                    None => true,
-                    Some(tc) => {
-                        let tv = host::run_chunk_transparent(tc.clone()).unwrap_or(Value::Undef);
-                        with_host(|h| exc_matches(h, &exc, &tv))
-                    }
+                    None => Ok(true),
+                    Some(tc) => host::run_chunk_transparent(tc.clone())
+                        .map(|typ| with_host(|h| exc_matches(h, &exc, &typ))),
                 };
-                if matches {
+                // Naming the type failed: that is raised while the caught
+                // exception is being handled.
+                if let Err(e2) = matches {
+                    with_host(|h| {
+                        let failed_at = h.cur_line_span();
+                        move_to(h, caught_at);
+                        h.capture_exc_tb(&exc);
+                        h.reset_traceback();
+                        move_to(h, failed_at);
+                        h.exc = Some(exc.clone());
+                        materialize_error(h, &e2);
+                    });
+                    pending = Some(e2);
+                    handled = true;
+                    break;
+                }
+                if matches == Ok(true) {
                     if let Some(name) = bind {
                         with_host(|h| h.set_name(name, exc.clone()));
                     }
@@ -4745,6 +4753,8 @@ fn b_try(vm: &mut VM, _: u8) -> Value {
                 }
             }
             if !handled {
+                // No handler took it: it goes on from where it was raised.
+                with_host(|h| move_to(h, caught_at));
                 pending = Some(e);
             }
         }
@@ -4776,9 +4786,7 @@ fn b_try(vm: &mut VM, _: u8) -> Value {
                         h.exc = entry_exc.clone();
                     });
                 }
-                if let Some((line, span)) = raised_at {
-                    with_host(|h| h.set_cur_line_span(line, span));
-                }
+                with_host(|h| move_to(h, raised_at));
             }
             Err(e) => {
                 pending = Some(e);
@@ -4827,8 +4835,9 @@ fn run_star_handlers(td: &host::TryDef, exc: &Value, entry_exc: &Option<Value>) 
         let Some(cur) = rest.clone() else { break };
         // `except*` always names a type — `except*:` is rejected at compile time.
         let Some(tc) = &hd.typ else { continue };
-        let tv = host::run_chunk_transparent(tc.clone()).unwrap_or(Value::Undef);
-        let (matched, remainder) = match excgroup::eg_match(&cur, &tv) {
+        let split =
+            host::run_chunk_transparent(tc.clone()).and_then(|typ| excgroup::eg_match(&cur, &typ));
+        let (matched, remainder) = match split {
             Ok(pair) => pair,
             Err(e) => return Some(e),
         };
@@ -6972,8 +6981,8 @@ pub fn py_repr(v: &Value) -> Result<String, String> {
             Some(Cont::Tuple(l.clone(), nt))
         }
         // Element order follows CPython's set hash-table layout (int subset).
-        Some(PyObj::Set(s)) => Some(Cont::Set(h.set_ordered_values(v, s))),
-        Some(PyObj::Frozenset(s)) => Some(Cont::Frozenset(h.set_ordered_values(v, s))),
+        Some(PyObj::Set(s)) => Some(Cont::Set(h.set_ordered_values(s))),
+        Some(PyObj::Frozenset(s)) => Some(Cont::Frozenset(h.set_ordered_values(s))),
         Some(PyObj::Deque { items, maxlen }) => {
             Some(Cont::Deque(items.iter().cloned().collect(), *maxlen))
         }
@@ -7206,7 +7215,12 @@ pub fn call_builtin_function(
     }
     // `time.*` — clocks and broken-down time.
     if let Some(f) = name.strip_prefix("time.") {
-        return call_time(f, args);
+        if !kwargs.is_empty() && f != "struct_time" {
+            return Err(host::type_error(&format!(
+                "{name}() takes no keyword arguments"
+            )));
+        }
+        return crate::stdlib::pytime::call(f, &args);
     }
     // `re.*` — regular expressions (module-level functions).
     if let Some(f) = name.strip_prefix("re.") {
@@ -9152,32 +9166,11 @@ fn call_named_builtin(
             Ok(with_host(|h| h.new_tuple(items)))
         }
         "set" | "frozenset" => {
-            let items = match args.first() {
-                Some(v) => host::iter_vec(v)?,
-                None => vec![],
-            };
-            let mut s: SetMap = SetMap::default();
-            for it in items {
-                let cands = with_host(|h| host::set_local_candidates(h, &s));
-                let k = host::with_instance_key(&it, host::KeyRole::Set, &cands, || {
-                    with_host(|h| h.to_key(&it))
-                })?;
-                host::set_put(&mut s, k, it);
+            let out = with_host(|h| h.new_setlike(SetMap::default(), name == "frozenset"));
+            if let Some(from) = args.first() {
+                set_update(&out, from)?;
             }
-            let merged_from = args.first().and_then(set_merge_source);
-            Ok(with_host(|h| {
-                let out = h.new_setlike(s, name == "frozenset");
-                if let Some((incoming, src)) = merged_from {
-                    let empty = SetMap::default();
-                    h.set_relayout_after_merge(
-                        &out,
-                        (&empty, host::SET_MINSIZE),
-                        incoming,
-                        src_ref(&src),
-                    );
-                }
-                out
-            }))
+            Ok(out)
         }
         "dict" => construct_dict(&args, &kwargs),
         "complex" => {
@@ -10093,13 +10086,17 @@ fn run_pysource(want_value: bool, args: &[Value]) -> Result<Value, String> {
                 h.code_files.insert(id, file.clone());
             }
         });
-        // The code runs in the innermost frame's slot; the caller's line and
-        // span are its own again afterwards.
+        // The code runs in the innermost frame's slot; the caller's file, line
+        // and span are its own again afterwards.
         let caller_at = with_host(|h| h.cur_line_span());
+        let caller_file = with_host(|h| h.swap_frame_file(Some(file)));
         let ran = crate::host::run_chunk_on(chunk);
-        if ran.is_err() {
-            with_host(|h| h.push_code_tb_frame(&filename));
-        }
+        with_host(|h| {
+            if ran.is_err() {
+                h.push_code_tb_frame(&filename);
+            }
+            h.swap_frame_file(caller_file);
+        });
         if let Some((line, span)) = caller_at {
             with_host(|h| h.set_cur_line_span(line, span));
         }
@@ -10659,7 +10656,6 @@ pub fn py_len(v: &Value) -> Result<usize, String> {
         Some(PyObj::Memoryview { len, .. }) => Ok(*len),
         Some(PyObj::Deque { items, .. }) => Ok(items.len()),
         Some(PyObj::List(l)) | Some(PyObj::Tuple(l)) => Ok(l.len()),
-        Some(PyObj::StructTime { .. }) => Ok(9),
         Some(PyObj::Dict(d)) => Ok(d.len()),
         Some(PyObj::Set(s)) | Some(PyObj::Frozenset(s)) => Ok(s.len()),
         Some(PyObj::DictView { dict, .. }) | Some(PyObj::MappingProxy { dict }) => {
@@ -13439,7 +13435,7 @@ fn copy_deep(v: &Value, memo: &Value) -> Result<Value, String> {
             };
             K::Dict(d.values().cloned().collect(), meta)
         }
-        Some(PyObj::Set(s)) => K::Set(s.values().cloned().collect()),
+        Some(PyObj::Set(s)) => K::Set(h.set_ordered_values(s)),
         Some(PyObj::Bytearray(b)) => K::Bytearray(b.clone()),
         Some(PyObj::Instance(inst)) => {
             let pairs = match h.get(&inst.dict) {
@@ -13510,7 +13506,7 @@ fn copy_deep(v: &Value, memo: &Value) -> Result<Value, String> {
             for it in &items {
                 let ci = copy_deep(it, memo)?;
                 let key = with_host(|h| h.to_key(&ci))?;
-                copied.insert(key, ci);
+                copied.add(key, ci);
             }
             let out = with_host(|h| h.new_set(copied));
             if let Some(i) = id {
@@ -13580,7 +13576,7 @@ fn f64_to_int(h: &mut host::PyHost, x: f64) -> Value {
 
 /// A builtin method/function's argument-count contract, mirroring the distinct
 /// CPython error messages each C calling convention produces.
-enum Arity {
+pub(crate) enum Arity {
     /// `METH_O` — exactly one positional. `qual` is the qualified name shown as
     /// `Type.method()`: "…() takes exactly one argument (N given)".
     ExactlyOne,
@@ -13592,6 +13588,9 @@ enum Arity {
     /// `METH_VARARGS` with optional trailing args: "method expected at most MAX
     /// argument(s), got N", or "…at least MIN…" when too few.
     VarRange(usize, usize),
+    /// `PyArg_ParseTuple` taking MIN to MAX arguments: "name() takes exactly K
+    /// arguments (N given)", or "at least"/"at most" when the two differ.
+    Parsed(usize, usize),
     /// An Argument Clinic function whose parameters can also be passed by
     /// keyword: "name() takes exactly K positional arguments (N given)". This is
     /// NOT [`Arity::VarExact`]'s wording — Clinic reports the *positional* count
@@ -13613,7 +13612,7 @@ enum Arity {
 /// Validate `argc` positional args against a method's [`Arity`], returning
 /// CPython's exact `TypeError` string on mismatch. `qual` is the `Type.method`
 /// qualified name; `name` is the bare method name (used by the VARARGS forms).
-fn check_arity(name: &str, qual: &str, spec: Arity, argc: usize) -> Result<(), String> {
+pub(crate) fn check_arity(name: &str, qual: &str, spec: Arity, argc: usize) -> Result<(), String> {
     let plural = |k: usize| if k == 1 { "argument" } else { "arguments" };
     match spec {
         Arity::ExactlyOne if argc != 1 => Err(host::type_error(&format!(
@@ -13634,6 +13633,17 @@ fn check_arity(name: &str, qual: &str, spec: Arity, argc: usize) -> Result<(), S
             "{name} expected at least {min} {}, got {argc}",
             plural(min)
         ))),
+        Arity::Parsed(min, max) if !(min..=max).contains(&argc) => {
+            let (bound, k) = match argc {
+                _ if min == max => ("exactly", min),
+                n if n < min => ("at least", min),
+                _ => ("at most", max),
+            };
+            Err(host::type_error(&format!(
+                "{name}() takes {bound} {k} {} ({argc} given)",
+                plural(k)
+            )))
+        }
         Arity::ClinicRange(..) => check_arity_kw(name, qual, spec, argc, 0),
         Arity::ClinicPositional(k) if argc != k => Err(host::type_error(&format!(
             "{name}() takes exactly {k} positional {} ({argc} given)",
@@ -13693,9 +13703,10 @@ fn check_arity_kw(
 fn math_arity(name: &str) -> Option<Arity> {
     Some(match name {
         "log" | "perm" => Arity::VarRange(1, 2),
-        "pow" | "atan2" | "copysign" | "fmod" | "remainder" | "ldexp" | "comb" | "sumprod" => {
-            Arity::VarExact(2)
-        }
+        "pow" | "atan2" | "copysign" | "fmod" | "remainder" | "ldexp" | "comb" | "sumprod"
+        | "dist" | "fmax" | "fmin" => Arity::VarExact(2),
+        "fma" => Arity::VarExact(3),
+        "nextafter" => Arity::ClinicPositional(2),
         "gcd" | "lcm" | "hypot" => return None,
         // `isclose(a, b, *, rel_tol=…, abs_tol=…)` — two positionals, keyword-only
         // tolerances.
@@ -13732,370 +13743,6 @@ fn call_typing(f: &str, args: Vec<Value>, kwargs: Vec<(String, Value)>) -> Resul
         }));
     }
     Err(host::name_error(&format!("_typing.{f}")))
-}
-
-/// Translate the character-class syntax Python and the `regex` crate disagree on.
-///
-/// Inside `[...]` Python treats almost everything as a literal, while the crate
-/// reserves several constructs there:
-///
-/// * `\b` is a backspace to Python (`[\b]` matches `"\x08"`) and a word-boundary
-///   assertion to the crate, which then rejects it in a class. `json`'s encoder
-///   compiles `[\x00-\x1f\\"\b\f\n\r\t]` at import time, so `import json` died on
-///   this.
-/// * `[` is a literal to Python and opens a NESTED class in the crate. `glob`
-///   compiles `([*?[])` — three literal metacharacters — and got "unclosed
-///   character class", taking `pathlib` with it.
-/// * `&&`, `~~` and `||` are the crate's set operators (intersection, symmetric
-///   difference, union) and plain repeated literals to Python. `--` is NOT in
-///   that list: Python reads it as a character RANGE and rejects it, so leaving
-///   it alone keeps both engines failing on the same input.
-///
-/// Class depth and backslash escapes are tracked so a construct outside a class,
-/// or one that is already escaped, is left alone.
-///
-/// `ascii` is `re.ASCII`, which a bytes pattern always has (see
-/// [`ascii_escape`]); `ignorecase` is `re.IGNORECASE`.
-fn rewrite_class_backspace(
-    pattern: &str,
-    verbose: bool,
-    ascii: bool,
-    ignorecase: bool,
-) -> std::borrow::Cow<'_, str> {
-    // Without `re.ASCII` every rewrite happens inside a class, so a pattern with
-    // none is unchanged.
-    if !ascii && !pattern.contains('[') {
-        return std::borrow::Cow::Borrowed(pattern);
-    }
-    // `re.ASCII` case folding, which the crate's Unicode `(?i)` cannot express.
-    let ascii_fold = ascii && ignorecase;
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::with_capacity(pattern.len());
-    let mut in_class = false;
-    // Where in `out` the open class began, so it can be rewritten whole.
-    let mut class_start = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' if i + 1 < chars.len() => {
-                if in_class && chars[i + 1] == 'b' {
-                    out.push_str("\\x08");
-                } else if let Some(class) = ascii
-                    .then(|| ascii_escape(chars[i + 1], in_class))
-                    .flatten()
-                {
-                    out.push_str(class);
-                } else if ascii_fold
-                    && !in_class
-                    && chars[i + 1] == 'x'
-                    && is_high_hex(&chars[i + 2..])
-                {
-                    // A non-ASCII byte written `\xHH`: see the literal arm below.
-                    out.push_str("(?-i:\\x");
-                    out.extend(&chars[i + 2..i + 4]);
-                    out.push(')');
-                    i += 4;
-                    continue;
-                } else {
-                    out.push('\\');
-                    out.push(chars[i + 1]);
-                }
-                i += 2;
-                continue;
-            }
-            // A group name (`(?P<name>`, `(?<name>`, `(?P=name)`), a
-            // conditional's group reference (`(?(name)`), an inline-flag group
-            // (`(?as)`, `(?i-s:`) and a `(?#…)` comment are copied as written:
-            // none of them is pattern text, and the `re.ASCII` rewrites below
-            // (a non-ASCII letter for case folding, a `k`/`s` literal) would
-            // break their syntax.
-            '(' if !in_class && ascii && chars.get(i + 1) == Some(&'?') => {
-                let rest: String = chars[i + 2..].iter().take(3).collect();
-                let named = rest.starts_with("P<")
-                    || rest.starts_with("P=")
-                    || rest.starts_with('(')
-                    || (rest.starts_with('<') && !rest[1..].starts_with(['=', '!']));
-                let flag_letters = chars[i + 2..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphabetic() || **c == '-')
-                    .count();
-                let after_flags = chars.get(i + 2 + flag_letters).copied();
-                let close = if named && (rest.starts_with("P<") || rest.starts_with('<')) {
-                    Some('>')
-                } else if named || rest.starts_with('#') {
-                    Some(')')
-                } else if flag_letters > 0 && matches!(after_flags, Some(':' | ')')) {
-                    after_flags
-                } else {
-                    None
-                };
-                if let Some(close) = close {
-                    if let Some(len) = chars[i..].iter().position(|&c| c == close) {
-                        out.extend(&chars[i..=i + len]);
-                        i += len + 1;
-                        continue;
-                    }
-                }
-            }
-            // `re.ASCII` folds `k` and `s` against `K` and `S` only, but in
-            // Unicode's case folding (CaseFolding.txt) U+212A KELVIN SIGN folds to
-            // `k` and U+017F LATIN SMALL LETTER LONG S to `s` — the only two
-            // non-ASCII characters that fold to an ASCII letter — so the crate's
-            // `(?i)` matched them. `(?-u:…)` keeps whatever case-sensitivity is in
-            // force at this point (a scoped `(?i:…)` included) and makes the
-            // folding ASCII's.
-            c if ascii && !in_class && matches!(c, 'k' | 'K' | 's' | 'S') => {
-                out.push_str("(?-u:");
-                out.push(c);
-                out.push(')');
-                i += 1;
-                continue;
-            }
-            // `^` right after the open negates; `]` in first position is a literal
-            // member rather than the close.
-            '[' if !in_class => {
-                in_class = true;
-                class_start = out.len();
-                out.push('[');
-                i += 1;
-                if chars.get(i) == Some(&'^') {
-                    out.push('^');
-                    i += 1;
-                }
-                if chars.get(i) == Some(&']') {
-                    out.push_str("\\]");
-                    i += 1;
-                }
-                continue;
-            }
-            // A literal `[` to Python; the start of a nested class to the crate.
-            '[' if in_class => {
-                out.push_str("\\[");
-                i += 1;
-                continue;
-            }
-            // Under `re.VERBOSE` Python ignores whitespace in the pattern but NOT
-            // inside a character class, while the crate's `x` flag ignores it in
-            // both. `json`'s whitespace scanner is `[ \t\n\r]*` compiled with
-            // VERBOSE, so the space was silently dropped from the class and
-            // `json.loads` could not skip the space after a comma — every object
-            // with more than one key failed to parse.
-            c if verbose && in_class && (c == ' ' || c == '\t') => {
-                out.push_str(if c == ' ' { "\\x20" } else { "\\t" });
-                i += 1;
-                continue;
-            }
-            // The crate's set operators are repeated literals to Python. Escaping
-            // the first character of the pair keeps both as members.
-            c if in_class && matches!(c, '&' | '~' | '|') && chars.get(i + 1) == Some(&c) => {
-                out.push('\\');
-                out.push(c);
-                out.push(c);
-                i += 2;
-                continue;
-            }
-            ']' if in_class => {
-                in_class = false;
-                out.push(']');
-                i += 1;
-                if ascii_fold {
-                    if let Some(folded) = ascii_fold_class(&out[class_start..]) {
-                        out.truncate(class_start);
-                        out.push_str(&folded);
-                    }
-                }
-                continue;
-            }
-            // `re.ASCII` folds case for the ASCII letters only, while the crate's
-            // `(?i)` folds by Unicode: `rb'(?i)\xe9'` must not match `b'\xc9'`
-            // ('é' and 'É' as latin-1), so a non-ASCII literal turns folding off
-            // for itself.
-            c if ascii_fold && !in_class && !c.is_ascii() => {
-                out.push_str("(?-i:");
-                out.push(c);
-                out.push(')');
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-/// A character class (`[…]`, in the crate's syntax) under `re.ASCII` case
-/// folding: case folding off for the class, and the other-case partner of
-/// every ASCII letter it names listed explicitly. The crate's `(?i)` folds a
-/// class by Unicode, so `rb'(?i)[\xe0-\xff]'` matched `b'\xc9'` and
-/// `(?i)[k]` matched U+212A KELVIN SIGN; CPython's `re.ASCII` folds `a-z`
-/// against `A-Z` and nothing else. Spelled this way, `[^a]` still excludes `A`.
-///
-/// `None` (leave the class as written) for a member this does not parse —
-/// an escape other than `\xHH`, a control-character escape or an escaped
-/// punctuation mark.
-fn ascii_fold_class(class: &str) -> Option<String> {
-    let inner = class.strip_prefix('[')?.strip_suffix(']')?;
-    let body: Vec<char> = inner.strip_prefix('^').unwrap_or(inner).chars().collect();
-    let mut partners = String::new();
-    let mut i = 0;
-    while i < body.len() {
-        // A nested class here came from `ascii_escape` (`[^0-9A-Za-z_]`) and
-        // already holds both cases of every letter in it.
-        let Some(lo) = class_member(&body, &mut i)? else {
-            continue;
-        };
-        let mut hi = lo;
-        if body.get(i) == Some(&'-') && i + 1 < body.len() {
-            i += 1;
-            hi = class_member(&body, &mut i)??;
-        }
-        for (first, last) in [('a', 'z'), ('A', 'Z')] {
-            let (from, to) = (lo.max(first), hi.min(last));
-            if from <= to {
-                let swap = |c: char| (c as u8 ^ 0x20) as char;
-                partners.push(swap(from));
-                partners.push('-');
-                partners.push(swap(to));
-            }
-        }
-    }
-    Some(format!("(?-i:{}{partners}])", &class[..class.len() - 1]))
-}
-
-/// Read one member of a class body at `body[*i]`, advancing past it: `Some(c)`
-/// for a single character, `None` for a nested class (skipped whole). The
-/// outer `None` is a member [`ascii_fold_class`] does not parse.
-fn class_member(body: &[char], i: &mut usize) -> Option<Option<char>> {
-    let c = body[*i];
-    *i += 1;
-    match c {
-        '[' => {
-            let len = body[*i..].iter().position(|&ch| ch == ']')?;
-            *i += len + 1;
-            Some(None)
-        }
-        '\\' => {
-            let e = *body.get(*i)?;
-            *i += 1;
-            Some(Some(match e {
-                'x' => {
-                    let hex: String = body.get(*i..*i + 2)?.iter().collect();
-                    *i += 2;
-                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
-                }
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                'f' => '\x0c',
-                'v' => '\x0b',
-                'a' => '\x07',
-                _ if !e.is_ascii_alphanumeric() => e,
-                _ => return None,
-            }))
-        }
-        _ => Some(Some(c)),
-    }
-}
-
-/// The crate spelling of a class escape under `re.ASCII` — `None` for an
-/// escape the flag does not change.
-///
-/// `re.ASCII` (and every bytes pattern, which has no other mode) restricts
-/// `\w \W \d \D \s \S \b \B` to ASCII: `\w` is `[a-zA-Z0-9_]`, `\s` is
-/// `[ \t\n\r\f\v]` (`_sre.c`'s `SRE_IS_SPACE`), `\b` sits between an ASCII word
-/// character and anything else. The crate's escapes are Unicode, so on a bytes
-/// subject (decoded latin-1, one char per byte) `\w` matched `b'\xe9'` and `\s`
-/// matched `b'\xa0'`, which CPython's do not. `\w`/`\W` turn case folding off
-/// because the crate's `(?i)` would add U+212A KELVIN SIGN to `[K]`, and the
-/// class already lists both cases. Inside a class the positive escapes become
-/// bare ranges and the negated ones a nested class, which the crate allows.
-fn ascii_escape(c: char, in_class: bool) -> Option<&'static str> {
-    Some(match (c, in_class) {
-        ('w', false) => "(?-i:[0-9A-Za-z_])",
-        ('W', false) => "(?-i:[^0-9A-Za-z_])",
-        ('d', false) => "[0-9]",
-        ('D', false) => "[^0-9]",
-        ('s', false) => "[\\t\\n\\x0B\\x0C\\r\\x20]",
-        ('S', false) => "[^\\t\\n\\x0B\\x0C\\r\\x20]",
-        ('b', false) => "(?-u:\\b)",
-        ('B', false) => "(?-u:\\B)",
-        ('w', true) => "0-9A-Za-z_",
-        ('W', true) => "[^0-9A-Za-z_]",
-        ('d', true) => "0-9",
-        ('D', true) => "[^0-9]",
-        ('s', true) => "\\t\\n\\x0B\\x0C\\r\\x20",
-        ('S', true) => "[^\\t\\n\\x0B\\x0C\\r\\x20]",
-        _ => return None,
-    })
-}
-
-/// Whether `rest` (what follows a `\x`) is two hex digits naming a byte above
-/// 0x7F — a non-ASCII literal written as an escape.
-fn is_high_hex(rest: &[char]) -> bool {
-    rest.len() >= 2
-        && rest[..2].iter().all(|c| c.is_ascii_hexdigit())
-        && matches!(rest[0], '8'..='9' | 'a'..='f' | 'A'..='F')
-}
-
-/// Add `x` to a Shewchuk exact-sum accumulator: `partials` holds non-overlapping
-/// values whose plain sum is the exact total, so the final add rounds once.
-fn exact_sum_push(partials: &mut Vec<f64>, mut x: f64) {
-    let mut i = 0;
-    for j in 0..partials.len() {
-        let mut y = partials[j];
-        if x.abs() < y.abs() {
-            std::mem::swap(&mut x, &mut y);
-        }
-        let hi = x + y;
-        let lo = y - (hi - x);
-        if lo != 0.0 {
-            partials[i] = lo;
-            i += 1;
-        }
-        x = hi;
-    }
-    partials.truncate(i);
-    partials.push(x);
-}
-
-/// Translate a Python `re` pattern + flag bits into the engines' syntax and
-/// compile it: the class-syntax and `re.ASCII` rewrites of
-/// [`rewrite_class_backspace`], then the flags as a leading inline group
-/// `(?imsx)`. `re` flag bits: I=2, M=8, S=16, X=64, ASCII=256 — and a bytes
-/// pattern is ASCII whatever its flags say, since bytes have no other mode.
-fn re_compile_raw(
-    pattern: &str,
-    flags: i64,
-    is_bytes: bool,
-) -> Result<crate::regexpr::PyRegex, String> {
-    let mut inline = String::new();
-    if flags & 2 != 0 {
-        inline.push('i');
-    }
-    if flags & 8 != 0 {
-        inline.push('m');
-    }
-    if flags & 16 != 0 {
-        inline.push('s');
-    }
-    if flags & 64 != 0 {
-        inline.push('x');
-    }
-    let ascii = is_bytes || (flags | re_inline_flags(pattern)) & 256 != 0;
-    let ignorecase = (flags | re_inline_flags(pattern)) & 2 != 0;
-    let pattern = rewrite_class_backspace(pattern, flags & 64 != 0, ascii, ignorecase);
-    let full = if inline.is_empty() {
-        pattern.to_string()
-    } else {
-        format!("(?{inline}){pattern}")
-    };
-    // `PyRegex` picks the engine: the linear-time one when it can take the
-    // pattern, the backtracking one when the pattern needs look-around. The
-    // error is the engine's own message, for a pattern CPython accepts and
-    // neither engine can run.
-    crate::regexpr::PyRegex::new(&full)
 }
 
 /// Bytes as the str engines see them: each byte decoded as latin-1, which maps
@@ -14176,66 +13823,24 @@ fn re_compile(pattern: &Value, flags: i64) -> Result<Value, String> {
     if let Some(p) = with_host(|h| h.re_cache.get(&key).cloned()) {
         return Ok(p);
     }
-    // The pattern is parsed as CPython's `re._parser` parses it first: what
-    // CPython refuses is refused with its `PatternError` (message, `pattern`,
-    // `pos`), and what it accepts reaches an engine. The parse also yields
-    // `Pattern.flags` as CPython reports it — the inline global flags (`(?i)`)
-    // folded in and `re.UNICODE` implied for a str pattern that did not ask for
-    // `re.ASCII`: `re.compile('a', re.I).flags` is 34, not 2.
     let chars: Vec<char> = src.chars().collect();
-    let shown = crate::sre_parse::check(&chars, !is_bytes, flags)
+    let parsed = crate::sre_parse::parse_pattern(&chars, !is_bytes, flags)
         .map_err(|refusal| crate::sre_parse::raise(refusal, &chars, !is_bytes))?;
-    // A pattern no engine takes is still raised as a `PatternError` (under
-    // CPython 3.13+'s name for the class; `re.error` is an alias of the same
-    // object), with no position: the parse above found nothing wrong with it.
-    let re = re_compile_raw(&src, flags, is_bytes).map_err(|msg| {
-        let refusal = crate::sre_parse::Refusal::Pattern { msg, pos: None };
-        crate::sre_parse::raise(refusal, &chars, !is_bytes)
-    })?;
-    let groups = re.captures_len().saturating_sub(1);
+    let (flags, groups) = (parsed.flags, parsed.groups);
+    let re = crate::regexpr::PyRegex::new(parsed);
     Ok(with_host(|h| {
         let id = h.regexes.len();
         h.regexes.push(re);
         let p = h.alloc(PyObj::Pattern {
             id,
             pattern: src,
-            flags: shown,
+            flags,
             groups,
             is_bytes,
         });
         h.re_cache.insert(key, p.clone());
         p
     }))
-}
-
-/// The flag bits of a pattern's leading global inline-flag groups (`(?im)`,
-/// `(?x)(?s)`): `a`=ASCII 256, `i`=2, `L`=4, `m`=8, `s`=16, `u`=32, `x`=64.
-fn re_inline_flags(src: &str) -> i64 {
-    let mut bits = 0;
-    let mut rest = src;
-    while let Some(body) = rest.strip_prefix("(?") {
-        let Some(end) = body.find(')') else { break };
-        let letters = &body[..end];
-        let mut group = 0;
-        for c in letters.chars() {
-            group |= match c {
-                'a' => 256,
-                'i' => 2,
-                'L' => 4,
-                'm' => 8,
-                's' => 16,
-                'u' => 32,
-                'x' => 64,
-                _ => return bits,
-            };
-        }
-        if letters.is_empty() {
-            break;
-        }
-        bits |= group;
-        rest = &body[end + 1..];
-    }
-    bits
 }
 
 /// Build a `PyObj::Match` from a regex match over `text` (byte spans), recording
@@ -14249,41 +13854,24 @@ fn re_build_match(
     pat_id: usize,
     subject: &Value,
     text: &str,
-    m_spans: Vec<Option<(usize, usize)>>,
+    found: crate::sre::Found,
     pos: usize,
     endpos: usize,
     is_bytes: bool,
 ) -> Value {
-    let named: Vec<(String, usize)> = with_host(|h| h.regexes[pat_id].named_groups());
+    let named: Vec<(String, usize)> = with_host(|h| h.regexes[pat_id].named_groups().to_vec());
     with_host(|h| {
         h.alloc(PyObj::Match {
             re: pat.clone(),
             string: subject.clone(),
             text: text.to_string(),
-            spans: m_spans,
+            spans: found.spans,
+            lastindex: found.lastindex,
             named,
             pos,
             endpos,
             is_bytes,
         })
-    })
-}
-
-/// Run a compiled pattern's search/match against `text` from byte `pos`,
-/// returning the group spans of the first match, or None. `anchored` (`match`,
-/// `fullmatch`) requires that match to start AT `pos`.
-fn re_first_match(
-    pat_id: usize,
-    text: &str,
-    pos: usize,
-    anchored: bool,
-) -> Option<Vec<Option<(usize, usize)>>> {
-    with_host(|h| {
-        let spans = h.regexes[pat_id].captures_at(text, pos)?;
-        if anchored && spans.first().copied().flatten().map(|(s, _)| s) != Some(pos) {
-            return None;
-        }
-        Some(spans)
     })
 }
 
@@ -14425,29 +14013,25 @@ pub fn re_pattern_method(
             // the text before it, as they do in CPython. Searching the slice
             // `text[pos..]` made `re.compile('^a').search('ba', 1)` match.
             let window = text.get(..endpos.max(pos)).unwrap_or(&text);
-            let anchored = method != "search";
-            let found = if method == "fullmatch" {
-                // Not "first match, then check where it ended": a lazy or
-                // alternating pattern's first match may stop short of
-                // `endpos` while another way of matching reaches it.
-                with_host(|h| {
-                    h.regexes[pat_id]
-                        .captures_full(window, pos)
-                        .filter(|sp| sp.first().copied().flatten().map(|(s, _)| s) == Some(pos))
-                })
-            } else {
-                re_first_match(pat_id, window, pos, anchored)
+            // `fullmatch` is not "first match, then check where it ended": a lazy or
+            // alternating pattern's first match may stop short of `endpos` while
+            // another way of matching reaches it.
+            let mode = crate::sre::Mode {
+                anchored: method != "search",
+                full: method == "fullmatch",
+                must_advance: false,
             };
+            let found = with_host(|h| h.regexes[pat_id].find(window, pos, mode));
             match found {
-                Some(spans) => Ok(re_build_match(
-                    pat, pat_id, &subject, &text, spans, pos, endpos, is_bytes,
+                Some(found) => Ok(re_build_match(
+                    pat, pat_id, &subject, &text, found, pos, endpos, is_bytes,
                 )),
                 None => Ok(Value::Undef),
             }
         }
         "findall" => {
             let text = re_subject(&subject, is_bytes)?;
-            let all = with_host(|h| h.regexes[pat_id].all_captures(&text));
+            let all = with_host(|h| h.regexes[pat_id].all_matches(&text));
             let grp = |spans: &crate::regexpr::Spans, i: usize| {
                 let s = spans
                     .get(i)
@@ -14460,6 +14044,7 @@ pub fn re_pattern_method(
             // it has one, a tuple of every group's text when it has several.
             let vals: Vec<Value> = all
                 .iter()
+                .map(|found| &found.spans)
                 .map(|spans| match groups {
                     0 => grp(spans, 0),
                     1 => grp(spans, 1),
@@ -14521,22 +14106,19 @@ pub fn re_pattern_method(
             // for a group that did not participate. `textwrap` splits on a pattern
             // that is ALL groups, so dropping them returned a list of empty strings
             // and every `fill`/`wrap` came back blank.
-            let (spans, groups) = with_host(|h| {
-                let re = &h.regexes[pat_id];
-                (re.all_captures(&text), re.captures_len())
-            });
+            let matches = with_host(|h| h.regexes[pat_id].all_matches(&text));
             let mut vals: Vec<Value> = Vec::new();
             let mut last = 0usize;
-            for (n, m) in spans.iter().enumerate() {
+            for (n, found) in matches.iter().enumerate() {
                 if maxsplit > 0 && n as i64 >= maxsplit {
                     break;
                 }
-                let Some((s, e)) = m.first().copied().flatten() else {
+                let Some((s, e)) = found.spans[0] else {
                     continue;
                 };
                 vals.push(re_text_value(is_bytes, &text[last..s]));
-                for g in 1..groups {
-                    vals.push(match m.get(g).copied().flatten() {
+                for group in &found.spans[1..] {
+                    vals.push(match *group {
                         Some((a, b)) => re_text_value(is_bytes, &text[a..b]),
                         None => Value::Undef,
                     });
@@ -14583,13 +14165,7 @@ fn re_scanner(
 /// one ended, or `None` once the subject is exhausted (and on every call after
 /// that). A port of `_sre_SRE_Scanner_match_impl`/`_search_impl`: each call
 /// resumes at the end of the last match, and after an EMPTY match the next one
-/// may not be empty at the same place (`must_advance`, see
-/// [`crate::regexpr::PyRegex::search_from`]).
-///
-/// For `match()` that rule has no stand-in: the engines cannot be asked for a
-/// non-empty match anchored where an empty one was found, so a `match()` that
-/// finds only the empty match again ends the scan — where `_sre.c` would try
-/// the pattern's other alternatives first.
+/// may not be empty at the same place (`must_advance`).
 pub fn re_scanner_method(sc: &Value, method: &str) -> Result<Value, String> {
     let Some(PyObj::ReScanner {
         pattern,
@@ -14614,15 +14190,13 @@ pub fn re_scanner_method(sc: &Value, method: &str) -> Result<Value, String> {
         return Ok(Value::Undef);
     };
     let window = text.get(..endpos.max(start)).unwrap_or(&text);
-    let spans = if method == "search" {
-        with_host(|h| h.regexes[pat_id].search_from(window, start, must_advance))
-    } else {
-        re_first_match(pat_id, window, start, true).filter(|spans| {
-            let empty_here = spans.first().copied().flatten() == Some((start, start));
-            !(must_advance && empty_here)
-        })
+    let mode = crate::sre::Mode {
+        anchored: method == "match",
+        full: false,
+        must_advance,
     };
-    let span = spans.as_ref().and_then(|s| s.first().copied().flatten());
+    let found = with_host(|h| h.regexes[pat_id].find(window, start, mode));
+    let span = found.as_ref().and_then(|found| found.spans[0]);
     with_host(|h| {
         if let Some(PyObj::ReScanner {
             next, must_advance, ..
@@ -14632,9 +14206,9 @@ pub fn re_scanner_method(sc: &Value, method: &str) -> Result<Value, String> {
             *must_advance = span.is_some_and(|(s, e)| s == e);
         }
     });
-    Ok(match spans {
-        Some(spans) => re_build_match(
-            &pattern, pat_id, &string, &text, spans, pos, endpos, is_bytes,
+    Ok(match found {
+        Some(found) => re_build_match(
+            &pattern, pat_id, &string, &text, found, pos, endpos, is_bytes,
         ),
         None => Value::Undef,
     })
@@ -14666,7 +14240,7 @@ fn re_join_error(index: usize, want_bytes: bool, found: &str) -> String {
 /// and group pieces by [`re_parse_template`] (so a bad template is an error
 /// even when nothing matches, as in CPython) and expanded per match; anything
 /// else is called with each match object, and a `None` result adds nothing.
-/// Both walk the same [`crate::regexpr::PyRegex::all_captures`] matches, so the
+/// Both walk the same [`crate::regexpr::PyRegex::all_matches`] matches, so the
 /// count, the empty-match rule and `subn`'s tally all agree with `findall`.
 ///
 /// `_sre.c` collects the untouched stretches and the replacements in a list
@@ -14689,7 +14263,7 @@ fn re_sub(
         let src = re_template_text(repl)?;
         let (groups, named) = with_host(|h| {
             let re = &h.regexes[pat_id];
-            (re.captures_len() - 1, re.named_groups())
+            (re.groups(), re.named_groups().to_vec())
         });
         Some((re_parse_template(&src, !t_bytes, groups, &named)?, t_bytes))
     } else {
@@ -14701,8 +14275,7 @@ fn re_sub(
         }
         None
     };
-    let all: Vec<Vec<Option<(usize, usize)>>> =
-        with_host(|h| h.regexes[pat_id].all_captures(&text));
+    let all = with_host(|h| h.regexes[pat_id].all_matches(&text));
     let mut out = String::new();
     let mut last = 0usize;
     let mut n = 0i64;
@@ -14711,18 +14284,18 @@ fn re_sub(
     // joins the list after the loop, so an error the loop itself raises (a
     // callable that raises on a later match) still comes first.
     let mut bad_item: Option<(usize, String)> = None;
-    for s in all {
+    for found in all {
         if count > 0 && n >= count {
             break;
         }
-        let (ms, me) = s.first().copied().flatten().unwrap_or((0, 0));
+        let (ms, me) = found.spans[0].unwrap_or((0, 0));
         if last < ms {
             out.push_str(&text[last..ms]);
             items += 1;
         }
         let piece = match &template {
             Some((pieces, t_bytes)) => {
-                let piece = re_expand(pieces, *t_bytes, is_bytes, &text, &s)?;
+                let piece = re_expand(pieces, *t_bytes, is_bytes, &text, &found.spans)?;
                 if *t_bytes != is_bytes {
                     let found = if *t_bytes { "bytes" } else { "str" };
                     bad_item.get_or_insert((items, found.to_string()));
@@ -14730,7 +14303,7 @@ fn re_sub(
                 Some(piece)
             }
             None => {
-                let m = re_build_match(pat, pat_id, subject, &text, s, 0, text.len(), is_bytes);
+                let m = re_build_match(pat, pat_id, subject, &text, found, 0, text.len(), is_bytes);
                 let r = host::invoke(repl, vec![m], vec![])?;
                 if matches!(r, Value::Undef) {
                     None
@@ -15125,210 +14698,6 @@ pub fn re_match_method(m: &Value, method: &str, args: &[Value]) -> Result<Value,
     }
 }
 
-/// Timezone constants (`timezone`, `altzone`, `daylight`, `tzname`) for the `time`
-/// module, derived from libc's `localtime_r` of "now" (the `timezone`/`tzname`
-/// globals are not exposed by the `libc` crate). `timezone` is seconds WEST of
-/// UTC; `altzone` is the DST variant.
-pub fn tz_info() -> (i64, i64, i64, String, String) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0) as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    let gmtoff = tm.tm_gmtoff as i64;
-    let zone = unsafe {
-        std::ffi::CStr::from_ptr(tm.tm_zone)
-            .to_string_lossy()
-            .into_owned()
-    };
-    let is_dst = tm.tm_isdst > 0;
-    let timezone = if is_dst { -gmtoff + 3600 } else { -gmtoff };
-    (timezone, timezone - 3600, is_dst as i64, zone.clone(), zone)
-}
-
-/// The process-start reference for the monotonic clock (fixed on first read).
-fn monotonic_origin() -> std::time::Instant {
-    use std::sync::OnceLock;
-    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
-    *ORIGIN.get_or_init(std::time::Instant::now)
-}
-
-/// Build a `struct_time` from a libc `tm` plus the gmt-offset and zone name.
-fn struct_time_from_tm(h: &mut host::PyHost, tm: &libc::tm, gmtoff: i64, zone: &str) -> Value {
-    let z = h.new_str(zone.to_string());
-    let fields = vec![
-        Value::Int(tm.tm_year as i64 + 1900),
-        Value::Int(tm.tm_mon as i64 + 1),
-        Value::Int(tm.tm_mday as i64),
-        Value::Int(tm.tm_hour as i64),
-        Value::Int(tm.tm_min as i64),
-        Value::Int(tm.tm_sec as i64),
-        Value::Int((tm.tm_wday as i64 + 6) % 7), // libc: Sun=0; Python: Mon=0
-        Value::Int(tm.tm_yday as i64 + 1),
-        Value::Int(tm.tm_isdst as i64),
-        Value::Int(gmtoff),
-        z,
-    ];
-    h.alloc(PyObj::StructTime { fields })
-}
-
-/// Convert a `struct_time` (or a plain 9-tuple) argument into a libc `tm`.
-fn struct_time_to_tm(args: &[Value]) -> Result<libc::tm, String> {
-    let seq = host::iter_vec(&arg0(args)?)?;
-    if seq.len() < 9 {
-        return Err(host::type_error(
-            "argument must be a struct_time or sequence of length 9",
-        ));
-    }
-    let g = |i: usize| with_host(|h| h.as_int(&seq[i])).unwrap_or(0) as libc::c_int;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = g(0) - 1900;
-    tm.tm_mon = g(1) - 1;
-    tm.tm_mday = g(2);
-    tm.tm_hour = g(3);
-    tm.tm_min = g(4);
-    tm.tm_sec = g(5);
-    tm.tm_wday = (g(6) + 1) % 7;
-    tm.tm_yday = g(7) - 1;
-    tm.tm_isdst = g(8);
-    Ok(tm)
-}
-
-/// Format a libc `tm` with `strftime` into an owned String.
-fn strftime_libc(fmt: &str, tm: &mut libc::tm) -> String {
-    let cfmt = match std::ffi::CString::new(fmt) {
-        Ok(c) => c,
-        Err(_) => return String::new(),
-    };
-    let mut buf = vec![0u8; 256];
-    let n = unsafe {
-        libc::strftime(
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            cfmt.as_ptr(),
-            tm,
-        )
-    };
-    String::from_utf8_lossy(&buf[..n]).into_owned()
-}
-
-/// `time.*` — clocks, `sleep`, and libc-backed broken-down time.
-fn call_time(f: &str, args: Vec<Value>) -> Result<Value, String> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now_secs = || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0)
-    };
-    let secs_arg = |args: &[Value]| -> i64 {
-        args.first()
-            .and_then(|v| with_host(|h| h.num_val(v)))
-            .map(|f| f as i64)
-            .unwrap_or_else(|| now_secs() as i64)
-    };
-    match f {
-        "time" => Ok(Value::Float(now_secs())),
-        "time_ns" => Ok(Value::Int(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0),
-        )),
-        "monotonic" | "perf_counter" | "process_time" => {
-            Ok(Value::Float(monotonic_origin().elapsed().as_secs_f64()))
-        }
-        "monotonic_ns" | "perf_counter_ns" | "process_time_ns" => {
-            Ok(Value::Int(monotonic_origin().elapsed().as_nanos() as i64))
-        }
-        "sleep" => {
-            let secs = args
-                .first()
-                .and_then(|v| with_host(|h| h.num_val(v)))
-                .unwrap_or(0.0);
-            if secs > 0.0 {
-                let d = std::time::Duration::from_secs_f64(secs);
-                #[cfg(feature = "stdlib-ffi")]
-                crate::ffi::allow_threads(|| std::thread::sleep(d));
-                #[cfg(not(feature = "stdlib-ffi"))]
-                std::thread::sleep(d);
-            }
-            Ok(Value::Undef)
-        }
-        "gmtime" | "localtime" => {
-            let t = secs_arg(&args) as libc::time_t;
-            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-            let (gmtoff, zone) = unsafe {
-                if f == "gmtime" {
-                    libc::gmtime_r(&t, &mut tm);
-                    (0i64, "UTC".to_string())
-                } else {
-                    libc::localtime_r(&t, &mut tm);
-                    let z = std::ffi::CStr::from_ptr(tm.tm_zone)
-                        .to_string_lossy()
-                        .into_owned();
-                    (tm.tm_gmtoff as i64, z)
-                }
-            };
-            Ok(with_host(|h| struct_time_from_tm(h, &tm, gmtoff, &zone)))
-        }
-        "mktime" => {
-            let mut tm = struct_time_to_tm(&args)?;
-            let t = unsafe { libc::mktime(&mut tm) };
-            Ok(Value::Float(t as f64))
-        }
-        "strftime" => {
-            let fmt0 = args.first().ok_or_else(|| {
-                host::type_error("strftime() takes at least 1 argument (0 given)")
-            })?;
-            let fmt = with_host(|h| h.as_str(fmt0))
-                .ok_or_else(|| host::type_error("strftime() argument 1 must be str"))?;
-            let mut tm = if args.len() > 1 {
-                struct_time_to_tm(&args[1..])?
-            } else {
-                let t = now_secs() as libc::time_t;
-                let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-                unsafe { libc::localtime_r(&t, &mut tm) };
-                tm
-            };
-            Ok(with_host(|h| h.new_str(strftime_libc(&fmt, &mut tm))))
-        }
-        "struct_time" => {
-            let seq = host::iter_vec(&arg0(&args)?)?;
-            if seq.len() < 9 {
-                return Err(host::type_error(
-                    "time.struct_time() takes a sequence of length 9 to 11",
-                ));
-            }
-            let mut fields: Vec<Value> = seq.into_iter().take(11).collect();
-            while fields.len() < 11 {
-                fields.push(Value::Undef);
-            }
-            Ok(with_host(|h| h.alloc(PyObj::StructTime { fields })))
-        }
-        "asctime" | "ctime" => {
-            let mut tm = if f == "asctime" && !args.is_empty() {
-                struct_time_to_tm(&args)?
-            } else {
-                let t = now_secs() as libc::time_t;
-                let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-                unsafe { libc::localtime_r(&t, &mut tm) };
-                tm
-            };
-            Ok(with_host(|h| {
-                h.new_str(
-                    strftime_libc("%a %b %e %H:%M:%S %Y", &mut tm)
-                        .trim()
-                        .to_string(),
-                )
-            }))
-        }
-        _ => Err(host::name_error(&format!("time.{f}"))),
-    }
-}
-
 /// CPython's `repr` of a float, for the `got <x>` tail of a math domain error
 /// (`-1.0`, `-inf`, `2.0`).
 fn math_arg_repr(x: f64) -> String {
@@ -15338,22 +14707,12 @@ fn math_arg_repr(x: f64) -> String {
 /// The `ValueError` CPython 3.14 raises for an out-of-domain `math` argument, or
 /// `None` when the call is in range. A NaN argument is always in range — CPython
 /// propagates it.
-fn math_domain_error(name: &str, x: f64, args: &[Value]) -> Option<String> {
+fn math_domain_error(name: &str, x: f64) -> Option<String> {
     if x.is_nan() {
         return None;
     }
     let msg = match name {
         "sqrt" if x < 0.0 => format!("expected a nonnegative input, got {}", math_arg_repr(x)),
-        "log" | "log2" | "log10" if x <= 0.0 => "expected a positive input".to_string(),
-        // `log(x, base)`: the BASE has the same domain as the value.
-        "log" => {
-            let base = args.get(1).and_then(as_f)?;
-            if base <= 0.0 && !base.is_nan() {
-                "expected a positive input".to_string()
-            } else {
-                return None;
-            }
-        }
         "log1p" if x <= -1.0 => format!("expected argument value > -1, got {}", math_arg_repr(x)),
         "asin" | "acos" if x.abs() > 1.0 => format!(
             "expected a number in range from -1 up to 1, got {}",
@@ -15754,9 +15113,20 @@ fn math_range_checked(x: f64, out: f64) -> Result<Value, String> {
 ///
 /// The list is explicit because the rest of the module does NOT take reals:
 /// `isqrt`/`gcd`/`lcm`/`factorial`/`comb`/`perm` take integers, `fsum`/`prod`/
-/// `dist`/`sumprod` take iterables, and `ldexp` takes a real and an integer.
+/// `dist`/`sumprod` take iterables, `log`/`log2`/`log10` read an int exactly,
+/// and `ldexp` takes a real and an integer.
 /// Coercing those would turn a correct integer error into a float one.
 const MATH_REAL_FNS: &[&str] = &[
+    "frexp",
+    "modf",
+    "ulp",
+    "signbit",
+    "isnormal",
+    "issubnormal",
+    "fmax",
+    "fmin",
+    "fma",
+    "nextafter",
     "sqrt",
     "fabs",
     "sin",
@@ -15774,9 +15144,6 @@ const MATH_REAL_FNS: &[&str] = &[
     "exp",
     "exp2",
     "expm1",
-    "log",
-    "log2",
-    "log10",
     "log1p",
     "lgamma",
     "gamma",
@@ -15806,7 +15173,7 @@ const MATH_REAL_FNS: &[&str] = &[
 /// `math.sqrt("s")`, `math.cos(None)` and `math.exp(object())` all answered for
 /// the argument `0.0` instead of raising, and `math.sqrt(10**30)` — a perfectly
 /// valid call — answered `0.0` because a bignum is not an `i64` either.
-fn math_real(v: &Value) -> Result<f64, String> {
+pub(crate) fn math_real(v: &Value) -> Result<f64, String> {
     if let Some(f) = as_f(v) {
         return Ok(f);
     }
@@ -15914,7 +15281,7 @@ fn math_round_to_int(name: &str, v: &Value) -> Result<Value, String> {
 /// `'float' object cannot be interpreted as an integer` whatever the argument
 /// actually was, so `math.isqrt("s")` blamed a float. `factorial` did not check
 /// at all: `as_int(v).unwrap_or(0)` answered `math.factorial(2.0)` with `1`.
-fn math_integer(v: &Value) -> Result<num_bigint::BigInt, String> {
+pub(crate) fn math_integer(v: &Value) -> Result<num_bigint::BigInt, String> {
     if let Some(n) = with_host(|h| h.big_val(v)) {
         return Ok(n);
     }
@@ -15954,9 +15321,9 @@ fn call_math_value(
     } else {
         format!("math.{name}")
     };
-    // Only `isclose` and `prod` take keywords; every other `math` function is
+    // Only `isclose`, `prod` and `nextafter` take keywords; every other `math` function is
     // positional-only and refuses any keyword at all.
-    if !kwargs.is_empty() && !matches!(name, "isclose" | "prod") {
+    if !kwargs.is_empty() && !matches!(name, "isclose" | "prod" | "nextafter") {
         return Err(host::type_error(&format!(
             "{qual}() takes no keyword arguments"
         )));
@@ -15992,7 +15359,7 @@ fn call_math_value(
     // `inf`. A NaN INPUT propagates without error in CPython, so each guard
     // excludes it. The wordings are 3.14's, which replaced the flat
     // "math domain error" of 3.9-3.13 for these functions.
-    if let Some(e) = math_domain_error(name, f0, args) {
+    if let Some(e) = math_domain_error(name, f0) {
         return Err(e);
     }
     match name {
@@ -16079,8 +15446,50 @@ fn call_math_value(
         "exp" => math_range_checked(f0, f0.exp()),
         "exp2" => math_range_checked(f0, f0.exp2()),
         "expm1" => Ok(Value::Float(f0.exp_m1())),
-        "log2" => Ok(Value::Float(f0.log2())),
-        "log10" => Ok(Value::Float(f0.log10())),
+        "log2" => pymath::log(&args[0], f64::log2).map(Value::Float),
+        "log10" => pymath::log(&args[0], f64::log10).map(Value::Float),
+        "frexp" => {
+            let (m, e) = pymath::frexp(f0);
+            Ok(with_host(|h| {
+                h.new_tuple(vec![Value::Float(m), Value::Int(e)])
+            }))
+        }
+        "modf" => {
+            let (fraction, whole) = pymath::modf(f0);
+            Ok(with_host(|h| {
+                h.new_tuple(vec![Value::Float(fraction), Value::Float(whole)])
+            }))
+        }
+        "ulp" => Ok(Value::Float(pymath::ulp(f0))),
+        "signbit" => Ok(Value::Bool(f0.is_sign_negative())),
+        "isnormal" => Ok(Value::Bool(f0.is_normal())),
+        "issubnormal" => Ok(Value::Bool(f0.is_subnormal())),
+        "fmax" | "fmin" => {
+            let f1 = args.get(1).and_then(as_f).unwrap_or(0.0);
+            Ok(Value::Float(if name == "fmax" {
+                pymath::fmax(f0, f1)
+            } else {
+                -pymath::fmax(-f0, -f1)
+            }))
+        }
+        "fma" => {
+            let at = |i: usize| args.get(i).and_then(as_f).unwrap_or(0.0);
+            pymath::fma(f0, at(1), at(2)).map(Value::Float)
+        }
+        "nextafter" => {
+            let mut steps = Value::Undef;
+            for (k, v) in kwargs {
+                if k != "steps" {
+                    return Err(host::type_error(&format!(
+                        "nextafter() got an unexpected keyword argument '{k}'"
+                    )));
+                }
+                steps = v.clone();
+            }
+            let f1 = args.get(1).and_then(as_f).unwrap_or(0.0);
+            pymath::nextafter(f0, f1, &steps).map(Value::Float)
+        }
+        "dist" => pymath::differences(&args[0], &args[1]).map(|d| Value::Float(vector_norm(d))),
         "log1p" => Ok(Value::Float(f0.ln_1p())),
         // Special functions Rust std lacks. `gamma`/`lgamma` are CPython's OWN
         // implementations ([`m_tgamma`]/[`m_lgamma`]); `erf`/`erfc` are the
@@ -16146,16 +15555,15 @@ fn call_math_value(
             Ok(with_host(|h| h.norm_big(n.sqrt())))
         }
         "log" => {
-            let base = args.get(1).and_then(as_f);
-            // `log(x, 1)` divides by `ln(1) == 0`; CPython reports the division,
-            // not a domain error.
-            if base == Some(1.0) {
-                return Err("ZeroDivisionError: division by zero".to_string());
+            let num = pymath::log(&args[0], f64::ln)?;
+            let Some(base) = args.get(1) else {
+                return Ok(Value::Float(num));
+            };
+            let den = pymath::log(base, f64::ln)?;
+            if den == 0.0 {
+                return Err("ZeroDivisionError: division by zero".into());
             }
-            Ok(Value::Float(match base {
-                Some(b) => f0.log(b),
-                None => f0.ln(),
-            }))
+            Ok(Value::Float(num / den))
         }
         "pow" => {
             let e = args.get(1).and_then(as_f).unwrap_or(0.0);
@@ -16222,87 +15630,15 @@ fn call_math_value(
                 }
             }))
         }
-        // `math.prod(iterable, *, start=1)` — the product of the elements, times
-        // `start`. `start` is what makes `prod` usable on a non-numeric monoid and
-        // what fixes the result type of an EMPTY iterable (`prod([], start=2.5)`
-        // is `2.5`, not `1`), so it participates in the int/float choice below
-        // exactly like an element does.
         "prod" => {
-            let items = with_host(|h| h.iter_items(&args[0]))?;
             let start = kwargs
                 .iter()
                 .find(|(k, _)| k == "start")
-                .map(|(_, v)| v.clone())
-                .unwrap_or(Value::Int(1));
-            // Int fast path stays exact; fall to float as soon as any element (or
-            // `start`) is a float, matching CPython's type promotion.
-            let all_int = std::iter::once(&start)
-                .chain(items.iter())
-                .all(|v| with_host(|h| h.big_val(v)).is_some());
-            if all_int {
-                use num_traits::ToPrimitive;
-                let mut acc = with_host(|h| h.big_val(&start)).unwrap();
-                for v in &items {
-                    acc *= with_host(|h| h.big_val(v)).unwrap();
-                }
-                return Ok(with_host(|h| match acc.to_i64() {
-                    Some(n) => Value::Int(n),
-                    None => h.alloc(PyObj::BigInt(acc)),
-                }));
-            }
-            let mut acc = as_f(&start).ok_or_else(|| host::type_error("must be a number"))?;
-            for v in &items {
-                acc *= as_f(v).ok_or_else(|| host::type_error("must be a number"))?;
-            }
-            Ok(Value::Float(acc))
+                .map_or(Value::Int(1), |(_, v)| v.clone());
+            pymath::prod(&args[0], start)
         }
-        // `math.fsum(iterable)` — a full-precision float sum (Shewchuk's exact
-        // running partial sums), so `fsum([0.1]*10) == 1.0` where a naive sum
-        // drifts. Matches CPython's `mathmodule.c` fsum.
-        "fsum" => {
-            let items = with_host(|h| h.iter_items(&args[0]))?;
-            let mut partials: Vec<f64> = Vec::new();
-            for it in &items {
-                let x = as_f(it).ok_or_else(|| host::type_error("must be real number"))?;
-                exact_sum_push(&mut partials, x);
-            }
-            Ok(Value::Float(partials.iter().sum()))
-        }
-        // `math.sumprod(p, q)` — the dot product, correctly rounded. Two int
-        // sequences sum EXACTLY (bignum), so it is usable as an integer kernel;
-        // otherwise each product is split by `fma` into its rounded value plus the
-        // exact rounding error, and both go into the same compensated accumulator
-        // `fsum` uses. `statistics.correlation` and `linear_regression` are built
-        // on this, and both are meaningless if the dot product drifts.
-        "sumprod" => {
-            let (p, q) =
-                with_host(|h| Ok::<_, String>((h.iter_items(&args[0])?, h.iter_items(&args[1])?)))?;
-            if p.len() != q.len() {
-                return Err("ValueError: Inputs are not the same length".into());
-            }
-            let all_int = with_host(|h| p.iter().chain(q.iter()).all(|v| h.big_val(v).is_some()));
-            if all_int {
-                let mut acc = num_bigint::BigInt::from(0);
-                for (a, b) in p.iter().zip(&q) {
-                    let (x, y) = with_host(|h| (h.big_val(a).unwrap(), h.big_val(b).unwrap()));
-                    acc += x * y;
-                }
-                return Ok(with_host(|h| h.norm_big(acc)));
-            }
-            let mut partials: Vec<f64> = Vec::new();
-            for (a, b) in p.iter().zip(&q) {
-                let x = as_f(a).ok_or_else(|| host::type_error("must be real number"))?;
-                let y = as_f(b).ok_or_else(|| host::type_error("must be real number"))?;
-                let prod = x * y;
-                // `fma(x, y, -prod)` is the part of `x * y` that `prod` lost.
-                let err = x.mul_add(y, -prod);
-                exact_sum_push(&mut partials, prod);
-                if err != 0.0 {
-                    exact_sum_push(&mut partials, err);
-                }
-            }
-            Ok(Value::Float(partials.iter().sum()))
-        }
+        "fsum" => pymath::fsum(&args[0]).map(Value::Float),
+        "sumprod" => pymath::sumprod(&args[0], &args[1]),
         // `math.comb(n, k)` — binomial coefficient n! / (k!(n-k)!), computed as
         // the running product (n-k+1..=n) / k! to stay bignum-exact. `math.perm(
         // n, k=None)` — the k-permutations n! / (n-k)! (k defaults to n → n!).
@@ -19504,7 +18840,7 @@ pub fn call_type_method(
     // (`frozenset(...).__contains__`, `"abc".__contains__`, …) is callable.
     if name == "__contains__" {
         let item = arg0(&args)?;
-        return Ok(Value::Bool(with_host(|h| h.contains(&item, recv))?));
+        return contains_value(recv.clone(), item).map(Value::Bool);
     }
     // `Counter` and `OrderedDict` define their own comparisons, which outrank
     // `object`'s: a Counter compares only with a Counter (else
@@ -20082,9 +19418,10 @@ fn generator_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, S
             };
             // A just-started generator only accepts `send(None)`.
             if name == "send" && !host::gen_started(recv) && !matches!(v, Value::Undef) {
-                return Err(host::type_error(
-                    "can't send non-None value to a just-started generator",
-                ));
+                let kind = with_host(|h| h.type_name(recv));
+                return Err(host::type_error(&format!(
+                    "can't send non-None value to a just-started {kind}"
+                )));
             }
             match host::gen_resume(recv, v)? {
                 Some(y) => Ok(y),
@@ -20804,12 +20141,8 @@ fn str_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String>
             Ok(Value::Int(count_range(&chars, &sub, start, end) as i64))
         }
         "isdigit" => Ok(Value::Bool(!s.is_empty() && s.chars().all(is_digit_char))),
-        "isalpha" => Ok(Value::Bool(
-            !s.is_empty() && s.chars().all(|c| c.is_alphabetic()),
-        )),
-        "isalnum" => Ok(Value::Bool(
-            !s.is_empty() && s.chars().all(|c| c.is_alphanumeric()),
-        )),
+        "isalpha" => Ok(Value::Bool(!s.is_empty() && s.chars().all(is_alpha_char))),
+        "isalnum" => Ok(Value::Bool(!s.is_empty() && s.chars().all(is_alnum_char))),
         "isspace" => Ok(Value::Bool(!s.is_empty() && s.chars().all(is_py_space))),
         "isupper" => Ok(Value::Bool(
             s.chars().any(|c| c.is_alphabetic())
@@ -21249,12 +20582,27 @@ fn is_numeric_char(c: char) -> bool {
     c.is_numeric()
 }
 
+/// `Py_UNICODE_ISALPHA`: a letter (`Lm`, `Lt`, `Lu`, `Ll` or `Lo`). Rust's
+/// `is_alphabetic` also takes combining vowel signs and letter numbers.
+pub(crate) fn is_alpha_char(c: char) -> bool {
+    use GeneralCategory::*;
+    c.is_ascii_alphabetic()
+        || matches!(
+            get_general_category(c),
+            ModifierLetter | TitlecaseLetter | UppercaseLetter | LowercaseLetter | OtherLetter
+        )
+}
+
+/// `Py_UNICODE_ISALNUM`: a letter or a number of any kind.
+pub(crate) fn is_alnum_char(c: char) -> bool {
+    is_alpha_char(c) || is_numeric_char(c)
+}
+
 /// CPython `str.isdecimal` / `Py_UNICODE_ISDECIMAL`: the Unicode `Nd` category
 /// (Decimal_Number) — ASCII `0-9` plus other scripts' decimal digits (Devanagari
 /// `०`, Thai `๓`, fullwidth), but NOT superscripts or fractions. Rust's
 /// `is_ascii_digit` covered only ASCII.
-fn is_decimal_char(c: char) -> bool {
-    use unicode_general_category::{get_general_category, GeneralCategory};
+pub(crate) fn is_decimal_char(c: char) -> bool {
     get_general_category(c) == GeneralCategory::DecimalNumber
 }
 
@@ -21330,7 +20678,6 @@ fn to_titlecase(ch: char) -> String {
 
 /// `Py_UNICODE_ISTITLE`: general category `Lt`.
 fn is_titlecase_char(ch: char) -> bool {
-    use unicode_general_category::{get_general_category, GeneralCategory};
     get_general_category(ch) == GeneralCategory::TitlecaseLetter
 }
 
@@ -22497,7 +21844,7 @@ fn set_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String>
             })?;
             with_host(|h| {
                 if let Some(PyObj::Set(s)) = h.get_mut(recv) {
-                    host::set_put(s, k, v);
+                    s.add(k, v);
                 }
             });
             Ok(Value::Undef)
@@ -22510,7 +21857,7 @@ fn set_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String>
             })?;
             let removed = with_host(|h| {
                 if let Some(PyObj::Set(s)) = h.get_mut(recv) {
-                    s.shift_remove(&k).is_some()
+                    s.discard(&k).is_some()
                 } else {
                     false
                 }
@@ -22525,31 +21872,31 @@ fn set_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String>
                 if let Some(PyObj::Set(s)) = h.get_mut(recv) {
                     s.clear();
                 }
-                h.set_forget_layout(recv);
             });
             Ok(Value::Undef)
         }
         // `union`/`intersection`/`difference` are variadic (`s.union(*others)`);
         // `symmetric_difference` takes exactly one argument.
-        "union" => set_variadic(recv, args, host::binop::BITOR),
-        "intersection" => set_variadic(recv, args, host::binop::BITAND),
-        "symmetric_difference" => set_binop(recv, args, host::binop::BITXOR),
-        "difference" => {
-            if args.is_empty() {
-                return set_method(recv, "copy", &[]);
-            }
-            let mut acc = recv.clone();
+        // `union` is a copy updated from each argument, `difference` a first
+        // difference with the rest discarded from it.
+        "union" => {
+            let out = set_method(recv, "copy", &[])?;
             for a in args {
-                let other_set = if with_host(|h| h.setlike(a).is_some()) {
-                    a.clone()
-                } else {
-                    call_builtin_function("set", vec![a.clone()], vec![])?
-                };
-                let aligned = host::align_operand(&acc, &other_set)?;
-                let other_set = aligned.unwrap_or(other_set);
-                acc = with_host(|h| h.arith(NumOp::Sub, &acc, &other_set))?;
+                set_update(&out, a)?;
             }
-            Ok(acc)
+            Ok(out)
+        }
+        "intersection" => set_intersection(recv, args),
+        "symmetric_difference" => set_symmetric_difference(recv, &arg0(args)?),
+        "difference" => {
+            let Some((first, rest)) = args.split_first() else {
+                return set_method(recv, "copy", &[]);
+            };
+            let out = set_difference(recv, first)?;
+            for a in rest {
+                set_difference_update(&out, a)?;
+            }
+            Ok(out)
         }
         "issubset" => {
             let other = iter_keys_against(&arg0(args)?, recv)?;
@@ -22572,70 +21919,23 @@ fn set_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String>
         // `set_copy` is `set_update_internal` into a new empty set, so the copy
         // gets the presized table a set-to-set merge makes.
         "copy" => {
-            let (s, frozen) = with_host(|h| match h.get(recv) {
-                Some(PyObj::Set(s)) => (s.clone(), false),
-                Some(PyObj::Frozenset(s)) => (s.clone(), true),
-                _ => (Default::default(), false),
+            let (copy, frozen) = with_host(|h| {
+                let copy = h.setlike(recv).map(SetMap::copied);
+                (copy.unwrap_or_default(), h.is_frozenset(recv))
             });
-            let src = set_merge_source(recv);
-            Ok(with_host(|h| {
-                let out = h.new_setlike(s, frozen);
-                if let Some((incoming, src)) = src {
-                    let empty = SetMap::default();
-                    h.set_relayout_after_merge(
-                        &out,
-                        (&empty, host::SET_MINSIZE),
-                        incoming,
-                        src_ref(&src),
-                    );
-                }
-                out
-            }))
+            Ok(with_host(|h| h.new_setlike(copy, frozen)))
         }
         // Variadic: `s.update(*others)` folds in every iterable argument.
         "update" => {
             for a in args {
-                let merge = set_merge_source(a).map(|m| (m, with_host(|h| h.set_layout_of(recv))));
-                let items = host::iter_vec(a)?;
-                for it in items {
-                    // Same keying as `add`: a user `__hash__` must run outside the
-                    // borrow, and a value-equal element already present collapses
-                    // onto its key rather than adding a duplicate slot.
-                    let cands = host::instance_key_candidates_for(recv, Some(&it));
-                    let k = host::with_instance_key(&it, host::KeyRole::Set, &cands, || {
-                        with_host(|h| h.to_key(&it))
-                    })?;
-                    with_host(|h| {
-                        if let Some(PyObj::Set(s)) = h.get_mut(recv) {
-                            host::set_put(s, k, it);
-                        }
-                    });
-                }
-                if let Some(((incoming, src), Some(before))) = merge {
-                    with_host(|h| {
-                        h.set_relayout_after_merge(
-                            recv,
-                            (&before.0, before.1),
-                            incoming,
-                            src_ref(&src),
-                        )
-                    });
-                }
+                set_update(recv, a)?;
             }
             Ok(Value::Undef)
         }
-        // `set_pop` takes the first live slot from its search finger, which for a
-        // table nothing was popped from is the first element in iteration order.
         "pop" => with_host(|h| {
-            let first = h
-                .set_entries_in_order(recv)
-                .and_then(|e| e.into_iter().next());
             if let Some(PyObj::Set(s)) = h.get_mut(recv) {
-                match first {
-                    Some((k, v)) => {
-                        s.shift_remove(&k);
-                        Ok(v)
-                    }
+                match s.pop() {
+                    Some(v) => Ok(v),
                     // Built through `key_error` so `.args` holds the bare
                     // message. Baking the quotes into the literal made the arg
                     // `"'pop from an empty set'"`, and `KeyError.__str__` reprs
@@ -22649,64 +21949,36 @@ fn set_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String>
                 Err(host::type_error("not a set"))
             }
         }),
-        // Both variadic: apply each argument's key set in sequence.
+        // `set_intersection_multi` swapped into the receiver.
         "intersection_update" => {
-            for a in args {
-                let other = iter_keys_against(a, recv)?;
-                with_host(|h| {
-                    if let Some(PyObj::Set(s)) = h.get_mut(recv) {
-                        s.retain(|k, _| other.contains(k));
-                    }
-                });
-            }
+            let result = set_intersection(recv, args)?;
+            with_host(|h| {
+                if let Some(Some(kept)) = h.with_set_mut(&result, |_, s| Some(std::mem::take(s))) {
+                    h.with_set_mut(recv, |_, s| s.take_body(kept));
+                }
+            });
             Ok(Value::Undef)
         }
         "difference_update" => {
             for a in args {
-                let other = iter_keys_against(a, recv)?;
-                with_host(|h| {
-                    if let Some(PyObj::Set(s)) = h.get_mut(recv) {
-                        s.retain(|k, _| !other.contains(k));
-                    }
-                });
+                set_difference_update(recv, a)?;
             }
             Ok(Value::Undef)
         }
         // `set_symmetric_difference_update_impl`: the set itself clears; an
-        // exact dict or a set is walked as is; any other iterable is first made
-        // a set, so a repeated element toggles once, not once per occurrence.
+        // exact dict is walked as is, any other iterable is first made a set, so
+        // a repeated element toggles once, not once per occurrence.
         "symmetric_difference_update" => {
             let other = arg0(args)?;
             if same_object(recv, &other) {
                 return set_method(recv, "clear", &[]);
             }
-            let walked = with_host(|h| {
-                h.setlike(&other).is_some()
-                    || (matches!(h.get(&other), Some(PyObj::Dict(_)))
-                        && h.type_name(&other) == "dict")
-            });
-            let other = if walked {
+            let other = if is_exact_dict(&other) {
                 other
             } else {
-                call_builtin_function("set", vec![other], vec![])?
+                as_set(&other)?
             };
-            let items = match with_host(|h| h.set_entries_in_order(&other)) {
-                Some(entries) => entries.into_iter().map(|(_, v)| v).collect(),
-                None => host::iter_vec(&other)?,
-            };
-            for it in items {
-                let cands = host::instance_key_candidates_for(recv, Some(&it));
-                let k = host::with_instance_key(&it, host::KeyRole::Set, &cands, || {
-                    with_host(|h| h.to_key(&it))
-                })?;
-                with_host(|h| {
-                    if let Some(PyObj::Set(s)) = h.get_mut(recv) {
-                        if s.shift_remove(&k).is_none() {
-                            host::set_put(s, k, it);
-                        }
-                    }
-                });
-            }
+            set_toggle_each(recv, &other)?;
             Ok(Value::Undef)
         }
         _ => Err(format!(
@@ -22752,17 +22024,126 @@ fn iter_keys_against(v: &Value, recv: &Value) -> Result<Vec<PKey>, String> {
     Ok(ks)
 }
 
-fn set_binop(recv: &Value, args: &[Value], tag: i64) -> Result<Value, String> {
-    let other = arg0(args)?;
-    // Coerce a non-set argument to a set first.
-    let other_set = if with_host(|h| h.setlike(&other).is_some()) {
-        other
-    } else {
-        call_builtin_function("set", vec![other], vec![])?
-    };
-    let aligned = host::align_operand(recv, &other_set)?;
-    let other_set = aligned.unwrap_or(other_set);
-    with_host(|h| h.binop(tag, recv, &other_set))
+/// Whether `v` is a `dict` and not an instance of a subclass.
+fn is_exact_dict(v: &Value) -> bool {
+    with_host(|h| matches!(h.get(v), Some(PyObj::Dict(_))) && h.type_name(v) == "dict")
+}
+
+/// `v` itself when it is a set or frozenset, else `set(v)`.
+fn as_set(v: &Value) -> Result<Value, String> {
+    if with_host(|h| h.setlike(v).is_some()) {
+        return Ok(v.clone());
+    }
+    call_builtin_function("set", vec![v.clone()], vec![])
+}
+
+/// The key `item` has among `recv`'s elements, resolved outside the borrow.
+fn set_element_key(recv: &Value, item: &Value) -> Result<PKey, String> {
+    let cands = host::instance_key_candidates_for(recv, Some(item));
+    host::with_instance_key(item, host::KeyRole::Set, &cands, || {
+        with_host(|h| h.to_key(item))
+    })
+}
+
+/// `set_update_internal`: fold `from` into `recv` — a set by merging tables, an
+/// exact dict after one presizing resize, any other iterable element by element.
+fn set_update(recv: &Value, from: &Value) -> Result<(), String> {
+    let aligned = host::align_operand(recv, from)?;
+    let from = aligned.as_ref().unwrap_or(from);
+    if same_object(recv, from) {
+        return Ok(());
+    }
+    let merged = with_host(|h| {
+        h.setlike(from)?;
+        h.with_set_mut(recv, |h, s| h.setlike(from).map(|other| s.merge(other)))
+    });
+    if merged.is_some() {
+        return Ok(());
+    }
+    let exact_dict = is_exact_dict(from);
+    let items = host::iter_vec(from)?;
+    if exact_dict {
+        with_host(|h| h.with_set_mut(recv, |_, s| s.presize(items.len())));
+    }
+    for item in items {
+        let key = set_element_key(recv, &item)?;
+        with_host(|h| h.with_set_mut(recv, |_, s| s.add(key, item)));
+    }
+    Ok(())
+}
+
+/// `set_intersection_multi`.
+fn set_intersection(recv: &Value, others: &[Value]) -> Result<Value, String> {
+    if others.is_empty() {
+        return set_method(recv, "copy", &[]);
+    }
+    let mut acc = recv.clone();
+    for other in others {
+        if with_host(|h| h.setlike(other).is_some()) {
+            let aligned = host::align_operand(&acc, other)?;
+            let other = aligned.as_ref().unwrap_or(other);
+            acc = with_host(|h| h.binop(host::binop::BITAND, &acc, other))?;
+            continue;
+        }
+        let (len, frozen) =
+            with_host(|h| (h.setlike(&acc).map_or(0, |s| s.len()), h.is_frozenset(&acc)));
+        let mut kept = SetMap::default();
+        for item in host::iter_vec(other)? {
+            let key = set_element_key(&acc, &item)?;
+            if with_host(|h| h.setlike(&acc).is_some_and(|s| s.contains_key(&key))) {
+                kept.add(key, item);
+                if kept.len() >= len {
+                    break;
+                }
+            }
+        }
+        acc = with_host(|h| h.new_setlike(kept, frozen));
+    }
+    Ok(acc)
+}
+
+/// `set_difference`.
+fn set_difference(recv: &Value, other: &Value) -> Result<Value, String> {
+    let sized = with_host(|h| h.setlike(other).is_some()) || is_exact_dict(other);
+    if !sized {
+        let out = set_method(recv, "copy", &[])?;
+        set_difference_update(&out, other)?;
+        return Ok(out);
+    }
+    let keys: host::HashSet<PKey> = iter_keys_against(other, recv)?.into_iter().collect();
+    Ok(with_host(|h| {
+        let kept = h
+            .setlike(recv)
+            .map(|s| s.difference(keys.len(), keys.iter(), |k| keys.contains(k)));
+        let frozen = h.is_frozenset(recv);
+        h.new_setlike(kept.unwrap_or_default(), frozen)
+    }))
+}
+
+/// `set_difference_update_internal`.
+fn set_difference_update(recv: &Value, other: &Value) -> Result<(), String> {
+    let keys = iter_keys_against(other, recv)?;
+    with_host(|h| h.with_set_mut(recv, |_, s| s.discard_all(keys.iter())));
+    Ok(())
+}
+
+/// `set_symmetric_difference`: a set of `other` with `recv`'s elements toggled.
+fn set_symmetric_difference(recv: &Value, other: &Value) -> Result<Value, String> {
+    let frozen = with_host(|h| h.is_frozenset(recv));
+    let out = with_host(|h| h.new_setlike(SetMap::default(), frozen));
+    set_update(&out, other)?;
+    set_toggle_each(&out, recv)?;
+    Ok(out)
+}
+
+/// Discard each element of set or dict `other` that `recv` holds, add each it
+/// lacks, in iteration order.
+fn set_toggle_each(recv: &Value, other: &Value) -> Result<(), String> {
+    for item in host::iter_vec(other)? {
+        let key = set_element_key(recv, &item)?;
+        with_host(|h| h.with_set_mut(recv, |_, s| s.toggle(key, item)));
+    }
+    Ok(())
 }
 
 /// The set operator a `dict_keys`/`dict_items` view answers (`dictviews_as_number`).
@@ -22916,45 +22297,6 @@ fn dictitems_xor(a: &Value, b: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
-/// Variadic set fold (`union`/`intersection`): apply `tag` between the receiver
-/// and every argument in turn, coercing non-set arguments to sets. With no
-/// arguments it returns a copy of the receiver (preserving set/frozenset type).
-/// A set layout as [`host::PyHost::set_layout_of`] hands it out.
-type SetLayout = (SetMap, usize);
-
-/// What `set_update_internal` folds in with ONE presizing resize rather than
-/// element by element: a set or frozenset, or an exact `dict`. Gives the
-/// source's length and, for a set, its layout. `None` for any other iterable.
-fn set_merge_source(v: &Value) -> Option<(usize, Option<SetLayout>)> {
-    with_host(|h| match h.get(v) {
-        Some(PyObj::Set(s) | PyObj::Frozenset(s)) => Some((s.len(), h.set_layout_of(v))),
-        Some(PyObj::Dict(d)) if h.type_name(v) == "dict" => Some((d.len(), None)),
-        _ => None,
-    })
-}
-
-fn src_ref(src: &Option<SetLayout>) -> Option<(&SetMap, usize)> {
-    src.as_ref().map(|(m, start)| (m, *start))
-}
-
-fn set_variadic(recv: &Value, args: &[Value], tag: i64) -> Result<Value, String> {
-    if args.is_empty() {
-        return set_method(recv, "copy", &[]);
-    }
-    let mut acc = recv.clone();
-    for a in args {
-        let other_set = if with_host(|h| h.setlike(a).is_some()) {
-            a.clone()
-        } else {
-            call_builtin_function("set", vec![a.clone()], vec![])?
-        };
-        let aligned = host::align_operand(&acc, &other_set)?;
-        let other_set = aligned.unwrap_or(other_set);
-        acc = with_host(|h| h.binop(tag, &acc, &other_set))?;
-    }
-    Ok(acc)
-}
-
 /// Resolve a slice bound that is an instance with `__index__` to a plain int,
 /// leaving ints, `None`, and everything else untouched. Used to normalize a
 /// slice before it drives a builtin-sequence read/assign/delete, and by
@@ -23092,39 +22434,47 @@ fn slice_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
     }))
 }
 
+/// Whether `v` is an exact `int` or `bool`, which a range looks up by arithmetic.
+/// Anything else is compared with each element.
+fn is_exact_int(h: &host::PyHost, v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::Bool(_)) || matches!(h.get(v), Some(PyObj::BigInt(_)))
+}
+
 fn range_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
-    let (start, stop, step) = with_host(|h| match h.get(recv) {
-        Some(PyObj::Range { start, stop, step }) => (*start, *stop, *step),
-        _ => (0, 0, 1),
-    });
-    let len = host::range_len(start, stop, step);
-    let arg = arg0(args)?;
-    // The integer value queried (`range.index`/`range.count` take an int); a
-    // non-int is simply "not in the range".
-    let target = with_host(|h| h.as_int(&arg));
-    // Position of `target` in the arithmetic progression, if any.
-    let pos = target.and_then(|t| {
-        if (t - start) % step == 0 {
-            let k = (t - start) / step;
-            (k >= 0 && k < len).then_some(k)
-        } else {
-            None
-        }
-    });
-    match name {
-        "count" => Ok(Value::Int(if pos.is_some() { 1 } else { 0 })),
-        "index" => match pos {
-            Some(k) => Ok(Value::Int(k)),
-            // CPython 3.11 changed this to name the method, matching
-            // `list.index(x): x not in list`; the old bare form is 3.9/3.10's.
-            None => {
-                let _ = with_host(|h| h.repr_of(&arg));
-                Err("ValueError: range.index(x): x not in range".to_string())
-            }
-        },
-        _ => Err(format!(
+    if !matches!(name, "count" | "index") {
+        return Err(format!(
             "AttributeError: 'range' object has no attribute '{name}'"
-        )),
+        ));
+    }
+    check_arity(
+        name,
+        &format!("range.{name}"),
+        Arity::ExactlyOne,
+        args.len(),
+    )?;
+    let item = &args[0];
+    if with_host(|h| is_exact_int(h, item)) {
+        return match (name, with_host(|h| h.range_position(recv, item))) {
+            ("count", found) => Ok(Value::Int(found.is_some().into())),
+            (_, Some(k)) => Ok(with_host(|h| h.norm_big(k))),
+            (_, None) => Err("ValueError: range.index(x): x not in range".into()),
+        };
+    }
+    // `_PySequence_IterSearch`.
+    let it = host::make_iterator(recv)?;
+    let (mut at, mut count) = (0, 0);
+    while let Some(element) = host::iter_step(&it)? {
+        if elem_equal(&element, item)? {
+            if name == "index" {
+                return Ok(Value::Int(at));
+            }
+            count += 1;
+        }
+        at += 1;
+    }
+    match name {
+        "count" => Ok(Value::Int(count)),
+        _ => Err("ValueError: sequence.index(x): x not in sequence".into()),
     }
 }
 

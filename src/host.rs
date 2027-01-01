@@ -22,7 +22,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
+mod frame_source;
 pub(crate) mod gc;
+mod pyset;
 pub mod threads;
 
 /// Builtin ids emitted by the compiler and registered on every VM. The compiler
@@ -126,6 +128,8 @@ pub mod ops {
     pub const TYPE_PARAMS: u16 = 91; // [[name, kind, bound, default, ...]] -> tuple of type parameters (PEP 695)
     pub const GENERIC_BASE: u16 = 92; // [type_params] -> `typing.Generic[params]`
     pub const GETFREE: u16 = 90; // [name] -> a free variable's value, or "cannot access free variable" NameError
+    pub const CALL_INTRINSIC: u16 = 93; // [name, args...] -> call of the builtin itself, whatever the program bound its name to
+    pub const CHECK_CATCH: u16 = 94; // [type, star?] -> type, or the TypeError of an `except` clause that cannot name it
 }
 
 /// In-place (augmented-assignment) op tags carried by `ops::INPLACE`. One per
@@ -1050,23 +1054,6 @@ pub enum DescKind {
     MemberDescriptor,
 }
 
-/// The attribute names of a `time.struct_time`, in order: the 9 sequence fields
-/// (`tm_year … tm_isdst`) then the two attribute-only extras (`tm_gmtoff`,
-/// `tm_zone`). Index/iteration cover only the first 9.
-pub const STRUCT_TIME_FIELDS: &[&str] = &[
-    "tm_year",
-    "tm_mon",
-    "tm_mday",
-    "tm_hour",
-    "tm_min",
-    "tm_sec",
-    "tm_wday",
-    "tm_yday",
-    "tm_isdst",
-    "tm_gmtoff",
-    "tm_zone",
-];
-
 /// Which `typing` type-parameter flavor a [`PyObj::TypeVarLike`] is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TypeVarKind {
@@ -1216,6 +1203,8 @@ pub enum PyObj {
         string: Value,
         text: String,
         spans: Vec<Option<(usize, usize)>>,
+        /// The group that closed last, `None` when none took part.
+        lastindex: Option<usize>,
         named: Vec<(String, usize)>,
         pos: usize,
         endpos: usize,
@@ -1238,13 +1227,6 @@ pub enum PyObj {
         next: Option<usize>,
         must_advance: bool,
         is_bytes: bool,
-    },
-    /// A `time.struct_time` — the 9-field broken-down time sequence
-    /// (`tm_year … tm_isdst`) plus the named-only `tm_gmtoff`/`tm_zone`. Indexes
-    /// and iterates as a 9-tuple; the extra two are attribute-only. `fields` holds
-    /// all 11 values in order.
-    StructTime {
-        fields: Vec<Value>,
     },
     /// A `typing` type parameter — `TypeVar`, `ParamSpec`, or `TypeVarTuple` — the
     /// C `_typing` primitives that `typing.py` builds on. `kind` selects which;
@@ -2206,7 +2188,7 @@ pub struct NtMeta {
 /// `PyObj::LruCache.cache_id`. `order` records insertion order for eviction when
 /// `maxsize` is set (`None` == unbounded). Keys are the hashable arg tuple.
 pub struct LruData {
-    pub map: SetMap,
+    pub map: IndexMap<PKey, Value, PyHasher>,
     pub order: VecDeque<PKey>,
     pub maxsize: Option<usize>,
     pub hits: u64,
@@ -2254,8 +2236,7 @@ pub type HashSet<T> = std::collections::HashSet<T, rustc_hash::FxBuildHasher>;
 pub type PyHasher = foldhash::fast::RandomState;
 /// A dict's entries: key → (original key object, value), in insertion order.
 pub type DictMap = IndexMap<PKey, (Value, Value), PyHasher>;
-/// A set's or frozenset's elements: key → original element, in insertion order.
-pub type SetMap = IndexMap<PKey, Value, PyHasher>;
+pub use pyset::SetMap;
 
 /// What one class answers on the attribute fast paths: each name
 /// [`PyHost::class_lookup`] resolved through its MRO (`None` for a miss),
@@ -2704,9 +2685,9 @@ impl Frame {
     }
 }
 
-/// `(filename, scope, line, caret start, caret end)` of a frame a CPython
-/// traceback is synthesized from.
-pub type TbFrameSpec = (String, String, u32, u32, u32);
+/// `(filename, scope, line, caret start, end line, caret end)` of a frame a
+/// CPython traceback is synthesized from.
+pub type TbFrameSpec = (String, String, u32, u32, u32, u32);
 
 /// What a CPython traceback is built from: pythonrs frames, outermost first,
 /// and the ffi handle of the CPython traceback they lead into.
@@ -2714,9 +2695,17 @@ pub struct TbSpec {
     pub frames: Vec<TbFrameSpec>,
     pub tail: Option<u32>,
 }
-/// `(filename, line, scope, caret columns)` of a frame a `StackSummary` is
-/// built from.
-pub type SummaryPart = (String, u32, String, Option<(u32, u32)>);
+/// The rest of a frame's position after its line, the columns as zero-based UTF-8
+/// byte offsets (`co_positions`).
+#[derive(Clone, Copy)]
+pub struct Extent {
+    pub start: u32,
+    pub end_line: u32,
+    pub end: u32,
+}
+
+/// `(filename, line, scope, extent)` of a frame a `StackSummary` is built from.
+pub type SummaryPart = (String, u32, String, Option<Extent>);
 
 /// One pythonrs frame an exception passed through: the scope name, the line
 /// and caret span it was executing, and the module whose file holds it.
@@ -2890,12 +2879,6 @@ pub struct PyHost {
     pub dict_meta: HashMap<u32, DictMeta>,
     /// `namedtuple` instance tags, keyed by the `PyObj::Tuple` heap index.
     pub nt_meta: HashMap<u32, NtMeta>,
-    /// The table size a set's iteration-order replay starts from, keyed by the
-    /// `PyObj::Set`/`PyObj::Frozenset` heap index. Absent means CPython's fresh
-    /// 8-slot table; a set built by a presizing merge (a constant display,
-    /// `set(other_set)`, `.copy()`, `|`) records the size CPython resized it to.
-    /// See `set_merge_layout`.
-    pub set_start: HashMap<u32, usize>,
     /// `lru_cache` memo tables, indexed by `PyObj::LruCache.cache_id`.
     lru_caches: Vec<LruData>,
     /// Names of classes decorated with `functools.total_ordering`. The decorator
@@ -3090,7 +3073,7 @@ pub struct PyHost {
     /// order. Run LIFO at interpreter shutdown ([`run_atexit_callbacks`]).
     pub atexit_callbacks: Vec<AtexitCallback>,
     /// Compiled `re` patterns, indexed by [`PyObj::Pattern`]'s `id`. The native
-    /// `re` module (backed by the `regex` crate) stores each compiled `Regex`
+    /// `re` module stores each compiled `Regex`
     /// here so a `PyObj::Pattern` stays cheap to clone.
     pub regexes: Vec<crate::regexpr::PyRegex>,
     /// `re`'s compile cache: `(source, flags, is_bytes)` to the `Pattern` already
@@ -3166,6 +3149,9 @@ struct GenCell {
     /// Where the generator object was made: `(module, line)` of the calling
     /// frame, which the un-awaited-coroutine warning names.
     created_at: (usize, u32),
+    /// The file the creating code names when it is not its module's (see
+    /// [`Frame::file`]).
+    created_file: Option<Rc<str>>,
     /// The body's VM runs and pins, parked here while it is suspended.
     gc: gc::GcContext,
 }
@@ -3695,7 +3681,6 @@ impl PyHost {
             io_handles: vec![IoCell::Stdout, IoCell::Stderr, IoCell::Stdin],
             dict_meta: HashMap::default(),
             nt_meta: HashMap::default(),
-            set_start: HashMap::default(),
             lru_caches: Vec::new(),
             total_ordering: HashSet::default(),
             exc_links: HashMap::default(),
@@ -4336,201 +4321,51 @@ impl PyHost {
     pub fn new_set(&mut self, items: SetMap) -> Value {
         self.alloc(PyObj::Set(items))
     }
-    /// A set/frozenset's elements in CPython iteration/`repr` order. For a set
-    /// whose every key has a reproducible hash (numbers and tuples of them —
-    /// see `reproducible_hash`) this is the open-addressing table order
-    /// (`{3, 1, 2}` → `1, 2, 3`), replayed from the table size recorded in
-    /// [`PyHost::set_start`]; any other set falls back to insertion order
-    /// (CPython randomizes string hashes, so no fixed order can match
-    /// byte-for-byte).
-    pub fn set_ordered_values(&self, v: &Value, s: &SetMap) -> Vec<Value> {
-        let Some(slots) = set_slot_order(s, self.set_start_of(v)) else {
-            return s.values().cloned().collect();
-        };
-        let vals: Vec<&Value> = s.values().collect();
-        slots.into_iter().map(|i| vals[i].clone()).collect()
+    /// A set or frozenset's elements in iteration order.
+    pub fn set_ordered_values(&self, s: &SetMap) -> Vec<Value> {
+        s.ordered().into_iter().map(|(_, v)| v.clone()).collect()
     }
 
-    /// The table size set `v`'s replay starts from.
-    fn set_start_of(&self, v: &Value) -> usize {
-        match v {
-            Value::Obj(id) => self.set_start.get(id).copied().unwrap_or(SET_MINSIZE),
-            _ => SET_MINSIZE,
-        }
-    }
-
-    /// Re-lay set `dst` as CPython's `set_update_internal` leaves it after
-    /// merging a set or an exact dict into it.
-    ///
-    /// `before` is `dst`'s contents (and replay start) before the merge;
-    /// `dst` already holds the merged elements, the new ones appended in the
-    /// source's iteration order; `incoming` is how many elements the source
-    /// had; `src` is the source SET's contents and replay start (`None` for a
-    /// dict). Only a set of reproducibly hashed keys has a reproducible layout,
-    /// so anything else is left in insertion order.
-    pub fn set_relayout_after_merge(
+    /// Change set `v` in place, `f` having the whole host to read from. `f` sees
+    /// `v` itself as empty, so an operand that may be `v` is settled first.
+    pub fn with_set_mut<R>(
         &mut self,
-        dst: &Value,
-        before: (&SetMap, usize),
-        incoming: usize,
-        src: Option<(&SetMap, usize)>,
-    ) {
-        let Value::Obj(id) = dst else { return };
-        let Some(PyObj::Set(merged) | PyObj::Frozenset(merged)) = self.get(dst) else {
-            return;
+        v: &Value,
+        f: impl FnOnce(&mut PyHost, &mut SetMap) -> R,
+    ) -> Option<R> {
+        let mut map = match self.get_mut(v)? {
+            PyObj::Set(s) | PyObj::Frozenset(s) => std::mem::take(s),
+            _ => return None,
         };
-        let Some((order, start)) = set_merge_layout(before, merged, incoming, src) else {
-            return;
-        };
-        let relaid: SetMap = order
-            .into_iter()
-            .filter_map(|k| merged.get(&k).map(|v| (k, v.clone())))
-            .collect();
-        if let Some(PyObj::Set(s) | PyObj::Frozenset(s)) = self.get_mut(dst) {
-            *s = relaid;
-        }
-        if start == SET_MINSIZE {
-            self.set_start.remove(id);
-        } else {
-            self.set_start.insert(*id, start);
-        }
-    }
-
-    /// `set.clear()` gives the set a fresh small table again.
-    pub fn set_forget_layout(&mut self, v: &Value) {
-        if let Value::Obj(id) = v {
-            self.set_start.remove(id);
-        }
-    }
-
-    /// `a | b` for two sets (`set_or`): a presized copy of `a` (`set_copy`),
-    /// then `set_update_internal` with `b`. Both steps are set-to-set merges, so
-    /// both shape the result's table. `None` unless both are sets.
-    fn set_union(&mut self, a: &Value, b: &Value) -> Option<Value> {
-        let (b_map, b_start) = self.set_layout_of(b)?;
-        let out = self.set_copy_with_layout(a)?;
-        let (before, start) = self.set_layout_of(&out)?;
-        if let Some(PyObj::Set(s) | PyObj::Frozenset(s)) = self.get_mut(&out) {
-            for (k, v) in &b_map {
-                s.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-        }
-        self.set_relayout_after_merge(&out, (&before, start), b_map.len(), Some((&b_map, b_start)));
-        Some(out)
-    }
-
-    /// A real set's `(key, element)` entries in CPython iteration order.
-    pub fn set_entries_in_order(&self, v: &Value) -> Option<Vec<(PKey, Value)>> {
-        let s = self.setlike(v)?;
-        let entries: Vec<(&PKey, &Value)> = s.iter().collect();
-        let order =
-            set_slot_order(s, self.set_start_of(v)).unwrap_or_else(|| (0..entries.len()).collect());
-        Some(
-            order
-                .into_iter()
-                .map(|i| (entries[i].0.clone(), entries[i].1.clone()))
-                .collect(),
-        )
-    }
-
-    /// A new set of `a`'s type holding a presized copy of `a` (`set_copy`).
-    fn set_copy_with_layout(&mut self, a: &Value) -> Option<Value> {
-        let (map, start) = self.set_layout_of(a)?;
-        let frozen = self.is_frozenset(a);
-        let n = map.len();
-        let out = self.new_setlike(map.clone(), frozen);
-        let empty = SetMap::default();
-        self.set_relayout_after_merge(&out, (&empty, SET_MINSIZE), n, Some((&map, start)));
-        Some(out)
-    }
-
-    /// `a - b` for two sets (`set_difference`). When `a` is more than four times
-    /// `b`'s size the result is a presized copy of `a` with `b`'s elements
-    /// discarded; otherwise a new set filled from `a` in iteration order with
-    /// the elements `b` lacks. `None` unless both are sets.
-    fn set_difference(&mut self, a: &Value, b: &Value) -> Option<Value> {
-        let other = self.setlike(b)?.clone();
-        let len_a = self.setlike(a)?.len();
-        if (len_a >> 2) > other.len() {
-            let out = self.set_copy_with_layout(a)?;
-            if let Some(PyObj::Set(s) | PyObj::Frozenset(s)) = self.get_mut(&out) {
-                for k in other.keys() {
-                    s.shift_remove(k);
-                }
-            }
-            return Some(out);
-        }
-        let kept: SetMap = self
-            .set_entries_in_order(a)?
-            .into_iter()
-            .filter(|(k, _)| !other.contains_key(k))
-            .collect();
-        let frozen = self.is_frozenset(a);
-        Some(self.new_setlike(kept, frozen))
-    }
-
-    /// `a & b` for two sets (`set_intersection`): a new set of `a`'s type,
-    /// filled by walking the SMALLER set in iteration order (`b` on a tie) and
-    /// keeping the elements the other one holds — the walked set's objects.
-    /// `None` unless both are sets.
-    fn set_intersection(&mut self, a: &Value, b: &Value) -> Option<Value> {
-        let (len_a, len_b) = (self.setlike(a)?.len(), self.setlike(b)?.len());
-        let (walk, probe) = if len_b > len_a { (a, b) } else { (b, a) };
-        let probe = self.setlike(probe)?.clone();
-        let kept: SetMap = self
-            .set_entries_in_order(walk)?
-            .into_iter()
-            .filter(|(k, _)| probe.contains_key(k))
-            .collect();
-        let frozen = self.is_frozenset(a);
-        Some(self.new_setlike(kept, frozen))
-    }
-
-    /// `a ^ b` for two sets (`set_symmetric_difference`): a presized copy of
-    /// `b` (typed as `a`), then each of `a`'s elements, in iteration order,
-    /// discarded if present and added if not. `None` unless both are sets.
-    fn set_symmetric_difference(&mut self, a: &Value, b: &Value) -> Option<Value> {
-        let walk = self.set_entries_in_order(a)?;
-        let (map, start) = self.set_layout_of(b)?;
-        let frozen = self.is_frozenset(a);
-        let n = map.len();
-        let out = self.new_setlike(map.clone(), frozen);
-        let empty = SetMap::default();
-        self.set_relayout_after_merge(&out, (&empty, SET_MINSIZE), n, Some((&map, start)));
-        if let Some(PyObj::Set(s) | PyObj::Frozenset(s)) = self.get_mut(&out) {
-            for (k, v) in walk {
-                if s.shift_remove(&k).is_none() {
-                    s.insert(k, v);
-                }
-            }
+        let out = f(self, &mut map);
+        if let Some(PyObj::Set(s) | PyObj::Frozenset(s)) = self.get_mut(v) {
+            *s = map;
         }
         Some(out)
     }
 
-    /// `s &= t` for two sets (`set_intersection_update`): CPython builds `s & t`
-    /// and swaps its body into `s`, so `s` takes the new set's freshly grown
-    /// table. `false` unless both are sets.
-    pub fn set_intersection_update(&mut self, a: &Value, b: &Value) -> bool {
-        let Some(result) = self.set_intersection(a, b) else {
-            return false;
+    /// `a op b` for two sets, where `tag` is a `binop` of the set algebra or
+    /// `None` for `-`. The result is of `a`'s type. `None` unless both are sets.
+    fn set_algebra(&mut self, tag: Option<i64>, a: &Value, b: &Value) -> Option<Value> {
+        let (x, y) = (self.setlike(a)?, self.setlike(b)?);
+        let same = matches!((a, b), (Value::Obj(i), Value::Obj(j)) if i == j);
+        let out = match tag {
+            Some(binop::BITAND) if same => x.copied(),
+            Some(binop::BITAND) => x.intersection(y),
+            Some(binop::BITOR) => {
+                let mut out = x.copied();
+                out.merge(y);
+                out
+            }
+            Some(_) => {
+                let mut out = y.copied();
+                out.symmetric_difference_update(x);
+                out
+            }
+            None => x.difference(y.len(), y.keys(), |k| y.contains_key(k)),
         };
-        let Some(PyObj::Set(kept) | PyObj::Frozenset(kept)) = self.get(&result) else {
-            return false;
-        };
-        let kept = kept.clone();
-        if let Some(PyObj::Set(s)) = self.get_mut(a) {
-            *s = kept;
-        }
-        self.set_forget_layout(a);
-        true
-    }
-
-    /// A set's contents and replay start, for passing as a merge source.
-    pub fn set_layout_of(&self, v: &Value) -> Option<(SetMap, usize)> {
-        match self.get(v) {
-            Some(PyObj::Set(s) | PyObj::Frozenset(s)) => Some((s.clone(), self.set_start_of(v))),
-            _ => None,
-        }
+        let frozen = self.is_frozenset(a);
+        Some(self.new_setlike(out, frozen))
     }
 
     pub fn new_frozenset(&mut self, items: SetMap) -> Value {
@@ -4741,10 +4576,9 @@ impl PyHost {
         let mut out: SetMap = SetMap::default();
         for it in items {
             if let Ok(k) = self.to_key(&it) {
-                out.insert(k, it);
+                out.add(k, it);
             }
         }
-        let _ = kind;
         Some(out)
     }
 
@@ -4943,6 +4777,12 @@ impl PyHost {
         if let Some(f) = self.frames.last() {
             self.traceback.push(TbEntry::Frame(TbFrame::of(f)));
         }
+    }
+    /// Set the file the innermost frame's code is from (see [`Frame::file`]),
+    /// returning the one it had.
+    pub fn swap_frame_file(&mut self, file: Option<Rc<str>>) -> Option<Rc<str>> {
+        let frame = self.frames.last_mut()?;
+        std::mem::replace(&mut frame.file, file)
     }
     /// An exception is leaving code `eval`/`exec` ran: that code's `<module>`
     /// frame — which ran in the innermost frame's slot, at the line it
@@ -6368,7 +6208,6 @@ impl PyHost {
                 Some(PyObj::GenericAlias { .. }) => "GenericAlias".into(),
                 Some(PyObj::TypeVarLike { kind, .. }) => kind.type_name().into(),
                 Some(PyObj::TypeAlias { .. }) => "typing.TypeAliasType".into(),
-                Some(PyObj::StructTime { .. }) => "struct_time".into(),
                 Some(PyObj::Pattern { .. }) => "re.Pattern".into(),
                 Some(PyObj::Match { .. }) => "re.Match".into(),
                 Some(PyObj::ReScanner { .. }) => "_sre.SRE_Scanner".into(),
@@ -6616,16 +6455,6 @@ impl PyHost {
                 ),
                 Some(PyObj::TypeVarLike { name, .. }) => name.clone(),
                 Some(PyObj::TypeAlias { qualname, .. }) => qualname.clone(),
-                Some(PyObj::StructTime { fields }) => {
-                    let fields = fields.clone();
-                    let parts: Vec<String> = STRUCT_TIME_FIELDS
-                        .iter()
-                        .zip(fields.iter())
-                        .filter(|(_, v)| !matches!(v, Value::Undef))
-                        .map(|(name, v)| format!("{name}={}", self.repr_of(v)))
-                        .collect();
-                    format!("time.struct_time({})", parts.join(", "))
-                }
                 // `_sre.c` renders the pattern's repr (a bytes pattern's as
                 // `b'…'`) and keeps its first 200 characters.
                 Some(PyObj::Pattern {
@@ -7309,7 +7138,7 @@ impl PyHost {
                             return "{...}".into();
                         }
                         let inner: Vec<String> = self
-                            .set_ordered_values(v, s)
+                            .set_ordered_values(s)
                             .iter()
                             .map(|x| self.repr_of(x))
                             .collect();
@@ -7326,7 +7155,7 @@ impl PyHost {
                             return "frozenset(...)".into();
                         }
                         let inner: Vec<String> = self
-                            .set_ordered_values(v, s)
+                            .set_ordered_values(s)
                             .iter()
                             .map(|x| self.repr_of(x))
                             .collect();
@@ -7865,20 +7694,12 @@ impl PyHost {
                     // Two ranges are equal iff they yield the same sequence: same
                     // length, and (empty, or same start and (len 1 or same step)).
                     (
-                        Some(PyObj::Range {
-                            start: s1,
-                            stop: e1,
-                            step: t1,
-                        }),
-                        Some(PyObj::Range {
-                            start: s2,
-                            stop: e2,
-                            step: t2,
-                        }),
-                    ) => {
-                        let (l1, l2) = (range_len(*s1, *e1, *t1), range_len(*s2, *e2, *t2));
-                        l1 == l2 && (l1 == 0 || (s1 == s2 && (l1 == 1 || t1 == t2)))
-                    }
+                        Some(PyObj::Range { .. } | PyObj::BigRange { .. }),
+                        Some(PyObj::Range { .. } | PyObj::BigRange { .. }),
+                    ) => match (self.to_key(a), self.to_key(b)) {
+                        (Ok(x), Ok(y)) => x == y,
+                        _ => false,
+                    },
                     // bytes/bytearray compare equal by content (`b'a' == bytearray(b'a')`).
                     (Some(PyObj::Bytes(x)), Some(PyObj::Bytes(y)))
                     | (Some(PyObj::Bytes(x)), Some(PyObj::Bytearray(y)))
@@ -8070,15 +7891,6 @@ impl PyHost {
             return Err("OverflowError: int too large to convert to float".into());
         }
         Ok(f)
-    }
-
-    /// `Match.lastindex` for a match of the compiled pattern `re` with these
-    /// `spans` — the group that closed last, `None` when none took part.
-    fn match_last_group(&self, re: &Value, spans: &crate::regexpr::Spans) -> Option<usize> {
-        match self.get(re) {
-            Some(PyObj::Pattern { id, .. }) => self.regexes[*id].last_closed_group(spans),
-            _ => None,
-        }
     }
 
     pub fn as_int(&self, v: &Value) -> Option<i64> {
@@ -8276,258 +8088,6 @@ pub fn dict_put(d: &mut DictMap, key: PKey, kv: Value, val: Value) {
             e.insert((kv, val));
         }
     }
-}
-
-/// Insert into a set with CPython semantics: a duplicate keeps the FIRST element
-/// object (`{1, 1.0, True}` → `{1}`).
-pub fn set_put(s: &mut SetMap, key: PKey, item: Value) {
-    s.entry(key).or_insert(item);
-}
-
-// ── CPython set iteration order (`setobject.c`) ──────────────────────────────
-//
-// A set/frozenset iterates (and reprs) in open-addressing table order, not
-// insertion order. For a set of numbers (and tuples of numbers) that order is
-// deterministic — an int's hash is `|n|` reduced modulo `2**61-1` with the sign
-// reapplied, and a float's and a complex's are built from the same reduction,
-// so they are the same on every run.
-//
-// pythonrs does not keep the table itself. A set's `IndexMap` holds its elements
-// in an order from which the table can be REPLAYED: inserting them one by one,
-// with `set_add_entry`'s growth rule, into a table of the size recorded in
-// `PyHost::set_start` (8 when absent) lands every element in the slot CPython
-// put it in. `.add()` in a loop and `set(iterable)` need nothing recorded. A
-// merge of a set or exact dict (`set_update_internal`: a constant set display,
-// `set(other_set)`, `.copy()`, `|`, `|=`, `.update()`) presizes the table in one
-// step instead, which `set_merge_layout` turns back into a replayable order and
-// start size. Deleted entries leave no dummies here, so a set that has had
-// elements removed replays as if they had never been inserted.
-//
-// String and bytes hashes are SipHash keyed by `_Py_HashSecret`, which
-// `pyhash::hash_secret` derives from `PYTHONHASHSEED` exactly as CPython does,
-// so a set of strings iterates in CPython's order for the same seed.
-
-pub const SET_MINSIZE: usize = 8;
-const SET_LINEAR_PROBES: usize = 9;
-const SET_PERTURB_SHIFT: u32 = 5;
-
-/// CPython's `hash()` for a machine int.
-///
-/// This returned `n` unchanged (bar `-1`), which is right only below the
-/// modulus: `hash(2**62)` is `2`, not `2**62`. Since the value feeds the set
-/// table's slot probe, a wrong hash placed large ints in the wrong slots and
-/// so produced the wrong ITERATION ORDER, not just a wrong number.
-fn cpython_int_hash(n: i64) -> i64 {
-    crate::pyhash::int_i64(n)
-}
-
-/// A faithful port of CPython `setobject.c`'s open-addressing table, restricted
-/// to what iteration order needs: it places each element (given by its hash and
-/// its original insertion index) and reports the final slot order. Elements are
-/// already distinct (deduped by `PKey`), so the equality branch never fires.
-struct SetTable {
-    slots: Vec<Option<(i64, usize)>>,
-    mask: usize,
-    fill: usize,
-    used: usize,
-}
-
-impl SetTable {
-    /// An empty table of `size` slots (a power of two, at least 8).
-    fn with_size(size: usize) -> SetTable {
-        SetTable {
-            slots: vec![None; size],
-            mask: size - 1,
-            fill: 0,
-            used: 0,
-        }
-    }
-
-    /// Probe for the first empty slot for `hash` (CPython perturb + linear-probe
-    /// sequence). All live elements are distinct, so we never match an occupant.
-    fn find_empty(slots: &[Option<(i64, usize)>], mask: usize, hash: i64) -> usize {
-        let mut perturb = hash as u64;
-        let mut i = (hash as u64 as usize) & mask;
-        loop {
-            let probes = if i + SET_LINEAR_PROBES <= mask {
-                SET_LINEAR_PROBES
-            } else {
-                0
-            };
-            for (entry, slot) in slots.iter().enumerate().skip(i).take(probes + 1) {
-                if slot.is_none() {
-                    return entry;
-                }
-            }
-            perturb >>= SET_PERTURB_SHIFT;
-            i = (i
-                .wrapping_mul(5)
-                .wrapping_add(1)
-                .wrapping_add(perturb as usize))
-                & mask;
-        }
-    }
-
-    fn add(&mut self, hash: i64, idx: usize) {
-        let slot = Self::find_empty(&self.slots, self.mask, hash);
-        self.slots[slot] = Some((hash, idx));
-        self.fill += 1;
-        self.used += 1;
-        // Grow when the table is ~3/5 full (CPython `fill*5 >= mask*3`).
-        if self.fill * 5 >= self.mask * 3 {
-            let minused = if self.used > 50000 {
-                self.used * 2
-            } else {
-                self.used * 4
-            };
-            self.resize(minused);
-        }
-    }
-
-    fn resize(&mut self, minused: usize) {
-        let newsize = set_table_size_for(minused);
-        let old = std::mem::replace(&mut self.slots, vec![None; newsize]);
-        self.mask = newsize - 1;
-        self.fill = self.used;
-        // Reinsert the live entries in old-table slot order (`set_insert_clean`).
-        for entry in old.into_iter().flatten() {
-            let (hash, idx) = entry;
-            let slot = Self::find_empty(&self.slots, self.mask, hash);
-            self.slots[slot] = Some((hash, idx));
-        }
-    }
-
-    /// The insertion indices of the live entries, in slot order.
-    fn slot_order(&self) -> Vec<usize> {
-        self.slots
-            .iter()
-            .filter_map(|s| s.map(|(_, idx)| idx))
-            .collect()
-    }
-}
-
-/// `set_table_resize`'s table size for `minused`: the smallest power of two,
-/// at least 8, that is greater than it.
-fn set_table_size_for(minused: usize) -> usize {
-    let mut newsize = SET_MINSIZE;
-    while newsize <= minused {
-        newsize <<= 1;
-    }
-    newsize
-}
-
-/// CPython's `hash()` of a key, for the keys whose hash does not depend on
-/// the per-process string-hash secret or on an object address: ints of any
-/// size, floats other than NaN, complex numbers, and tuples of those.
-fn reproducible_hash(k: &PKey) -> Option<i64> {
-    match k {
-        PKey::Int(n) => Some(cpython_int_hash(*n)),
-        PKey::Big(b) => Some(crate::pyhash::int_big(b)),
-        PKey::FloatBits(bits) => crate::pyhash::double(f64::from_bits(*bits)),
-        PKey::Complex(re, im) => crate::pyhash::complex(f64::from_bits(*re), f64::from_bits(*im)),
-        PKey::None => Some(crate::pyhash::NONE),
-        // str/bytes hashes come from the process secret (`PYTHONHASHSEED`),
-        // which `pyhash::hash_secret` reproduces, so the table order does too.
-        PKey::Str(s) => Some(crate::pyhash::string(s)),
-        PKey::Bytes(b) => Some(crate::pyhash::buffer(b)),
-        PKey::Tuple(items) => {
-            let hashes: Option<Vec<i64>> = items.iter().map(reproducible_hash).collect();
-            Some(crate::pyhash::tuple(&hashes?))
-        }
-        PKey::Frozenset(items) => {
-            let hashes: Option<Vec<i64>> = items.iter().map(reproducible_hash).collect();
-            Some(crate::pyhash::frozenset(&hashes?))
-        }
-        _ => None,
-    }
-}
-
-/// Replay `s` into a table that starts with `start` slots. `None` when a key
-/// has no reproducible hash ([`reproducible_hash`]).
-fn set_replay(s: &SetMap, start: usize) -> Option<SetTable> {
-    let mut t = SetTable::with_size(start);
-    for (idx, k) in s.keys().enumerate() {
-        t.add(reproducible_hash(k)?, idx);
-    }
-    Some(t)
-}
-
-/// The insertion indices of `s`, reordered into CPython set iteration order
-/// for a replay starting at `start` slots.
-fn set_slot_order(s: &SetMap, start: usize) -> Option<Vec<usize>> {
-    set_replay(s, start).map(|t| t.slot_order())
-}
-
-/// The replayable layout — key order and starting table size — CPython's
-/// `set_update_internal` produces when it merges a set (`set_merge_lock_held`)
-/// or an exact dict into a set.
-///
-/// `before` is the receiver's contents and replay start before the merge;
-/// `merged` its contents after, the new keys appended in the source's iteration
-/// order; `incoming` the source's length; `src` the source set's contents and
-/// replay start (`None` for a dict). The steps are CPython's:
-///
-/// 1. One presizing resize when `(fill + incoming) * 5 >= mask * 3`, to
-///    `set_table_resize(so, (used + incoming) * 2)` — the existing entries are
-///    reinserted in slot order, so that order becomes the replay order.
-/// 2. Into an EMPTY receiver whose table is now the source's size, the source's
-///    slots are copied verbatim, which the source's own replay reproduces.
-/// 3. Otherwise each source key is inserted in the source's iteration order —
-///    `set_insert_clean` into an empty receiver, `set_add_entry` (with its growth
-///    rule) into a non-empty one; the replay does exactly that.
-///
-/// `None` when a key has no reproducible hash ([`reproducible_hash`]).
-fn set_merge_layout(
-    before: (&SetMap, usize),
-    merged: &SetMap,
-    incoming: usize,
-    src: Option<(&SetMap, usize)>,
-) -> Option<(Vec<PKey>, usize)> {
-    let (before_keys, mut start) = before;
-    if merged.keys().any(|k| reproducible_hash(k).is_none()) {
-        return None;
-    }
-    let table = set_replay(before_keys, start)?;
-    let keys: Vec<&PKey> = before_keys.keys().collect();
-    let mut order: Vec<PKey> = keys.iter().map(|k| (*k).clone()).collect();
-    let mut mask = table.mask;
-    if incoming == 0 {
-        return Some((order, start));
-    }
-    if (table.fill + incoming) * 5 >= table.mask * 3 {
-        start = set_table_size_for((table.used + incoming) * 2);
-        mask = start - 1;
-        order = table
-            .slot_order()
-            .into_iter()
-            .map(|i| keys[i].clone())
-            .collect();
-    }
-    if table.used == 0 {
-        if let Some((src_keys, src_start)) = src {
-            if set_replay(src_keys, src_start)?.mask == mask {
-                return Some((src_keys.keys().cloned().collect(), src_start));
-            }
-        }
-    }
-    // The new keys go in in the source's ITERATION order, whatever order the
-    // caller appended them in.
-    let added: Vec<&PKey> = merged.keys().skip(before_keys.len()).collect();
-    match src {
-        Some((src_keys, src_start)) => {
-            let src_list: Vec<&PKey> = src_keys.keys().collect();
-            let added: HashSet<&PKey> = added.into_iter().collect();
-            order.extend(
-                set_slot_order(src_keys, src_start)?
-                    .into_iter()
-                    .map(|i| src_list[i])
-                    .filter(|k| added.contains(k))
-                    .cloned(),
-            );
-        }
-        None => order.extend(added.into_iter().cloned()),
-    }
-    Some((order, start))
 }
 
 // ── instance hashing (user `__hash__` / `__eq__` as dict/set keys) ───────────
@@ -8987,7 +8547,7 @@ fn setlike_map(h: &PyHost, v: &Value) -> Option<SetMap> {
 /// `int`/`str`/tuple-keyed containers keep their existing fast path.
 pub fn align_operand(a: &Value, b: &Value) -> Result<Option<Value>, String> {
     enum Side {
-        Set(Vec<Value>, bool),
+        Set(SetMap, bool),
         Dict(Vec<(Value, Value)>),
     }
     let (cands, side) = match with_host(|h| match (setlike_map(h, a), setlike_map(h, b)) {
@@ -8997,11 +8557,7 @@ pub fn align_operand(a: &Value, b: &Value) -> Result<Option<Value>, String> {
             if !any_value_keyed(x.keys()) || !any_value_keyed(y.keys()) {
                 return None;
             }
-            let items = y.values().cloned().collect();
-            Some((
-                set_local_candidates(h, &x),
-                Side::Set(items, h.is_frozenset(b)),
-            ))
+            Some((set_local_candidates(h, &x), Side::Set(y, h.is_frozenset(b))))
         }
         _ => match (h.get(a), h.get(b)) {
             (Some(PyObj::Dict(x)), Some(PyObj::Dict(y))) => {
@@ -9019,12 +8575,9 @@ pub fn align_operand(a: &Value, b: &Value) -> Result<Option<Value>, String> {
     };
     match side {
         Side::Set(items, frozen) => {
-            let mut out: SetMap = SetMap::with_capacity_and_hasher(items.len(), Default::default());
-            for it in items {
-                let k =
-                    with_instance_key(&it, KeyRole::Set, &cands, || with_host(|h| h.to_key(&it)))?;
-                set_put(&mut out, k, it);
-            }
+            let out = items.rekeyed(|it| {
+                with_instance_key(it, KeyRole::Set, &cands, || with_host(|h| h.to_key(it)))
+            })?;
             Ok(Some(with_host(|h| h.new_setlike(out, frozen))))
         }
         Side::Dict(pairs) => {
@@ -10048,12 +9601,12 @@ impl PyHost {
                 }
                 // set difference (result type follows the left operand;
                 // dict_keys/dict_items views participate as key-sets)
-                if let Some(out) = self.set_difference(a, b) {
+                if let Some(out) = self.set_algebra(None, a, b) {
                     return Ok(out);
                 }
                 if let (Some(mut out), Some(y)) = (self.setmap_of(a), self.setmap_of(b)) {
                     for k in y.keys() {
-                        out.shift_remove(k);
+                        out.discard(k);
                     }
                     let frozen = self.is_frozenset(a);
                     return Ok(self.new_setlike(out, frozen));
@@ -10343,6 +9896,24 @@ impl PyHost {
         Ok(Value::Bool(res))
     }
 
+    /// Order two sequences: the first pair that is not `==` decides, then the
+    /// lengths. Equal pairs are never ordered (`(None, 1) < (None, 2)`).
+    fn order_items<'a>(
+        &self,
+        x: impl IntoIterator<Item = &'a Value, IntoIter: ExactSizeIterator>,
+        y: impl IntoIterator<Item = &'a Value, IntoIter: ExactSizeIterator>,
+        sym: &str,
+    ) -> Result<std::cmp::Ordering, String> {
+        let (x, y) = (x.into_iter(), y.into_iter());
+        let lengths = x.len().cmp(&y.len());
+        for (p, q) in x.zip(y) {
+            if !self.equal(p, q) {
+                return self.order(p, q, sym);
+            }
+        }
+        Ok(lengths)
+    }
+
     fn order(&self, a: &Value, b: &Value, sym: &str) -> Result<std::cmp::Ordering, String> {
         use std::cmp::Ordering;
         // Exact integer comparison first: two integers (either may be a bignum
@@ -10376,35 +9947,11 @@ impl PyHost {
             | (Some(PyObj::Bytearray(x)), Some(PyObj::Bytes(y)))
             | (Some(PyObj::Bytearray(x)), Some(PyObj::Bytearray(y))) => Ok(x.cmp(y)),
             (Some(PyObj::List(x)), Some(PyObj::List(y)))
-            | (Some(PyObj::Tuple(x)), Some(PyObj::Tuple(y))) => {
-                for (p, q) in x.iter().zip(y.iter()) {
-                    // The first pair that is not `==` decides; pairs that are
-                    // equal are never ordered (`(None, 1) < (None, 2)`).
-                    if self.equal(p, q) {
-                        continue;
-                    }
-                    let o = self.order(p, q, sym)?;
-                    if o != Ordering::Equal {
-                        return Ok(o);
-                    }
-                }
-                Ok(x.len().cmp(&y.len()))
-            }
+            | (Some(PyObj::Tuple(x)), Some(PyObj::Tuple(y))) => self.order_items(x, y, sym),
             // `deque_richcompare` orders two deques the way a list orders: by the
             // first differing element, then by length.
             (Some(PyObj::Deque { items: x, .. }), Some(PyObj::Deque { items: y, .. })) => {
-                for (p, q) in x.iter().zip(y.iter()) {
-                    // The first pair that is not `==` decides; pairs that are
-                    // equal are never ordered (`(None, 1) < (None, 2)`).
-                    if self.equal(p, q) {
-                        continue;
-                    }
-                    let o = self.order(p, q, sym)?;
-                    if o != Ordering::Equal {
-                        return Ok(o);
-                    }
-                }
-                Ok(x.len().cmp(&y.len()))
+                self.order_items(x, y, sym)
             }
             // Ordering a slice is ordering its bounds tuple, element by element.
             // Note this makes an incomparable PAIR OF BOUNDS report the BOUNDS'
@@ -10667,48 +10214,39 @@ impl PyHost {
                 }
                 // set operations (result type follows the left operand;
                 // dict_keys/dict_items views participate as key-sets)
-                if let Some(out) = match tag {
-                    binop::BITAND => self.set_intersection(a, b),
-                    binop::BITXOR => self.set_symmetric_difference(a, b),
-                    _ => None,
-                } {
+                if let Some(out) = self.set_algebra(Some(tag), a, b) {
                     return Ok(out);
                 }
                 if let (Some(x), Some(y)) = (self.setmap_of(a), self.setmap_of(b)) {
                     let mut out = SetMap::default();
                     match tag {
                         binop::BITAND => {
-                            for (k, v) in &x {
+                            for (k, v) in x.iter() {
                                 if y.contains_key(k) {
-                                    out.insert(k.clone(), v.clone());
+                                    out.add(k.clone(), v.clone());
                                 }
                             }
                         }
                         binop::BITOR => {
                             out = x.clone();
-                            for (k, v) in &y {
-                                out.entry(k.clone()).or_insert_with(|| v.clone());
+                            for (k, v) in y.iter() {
+                                out.add(k.clone(), v.clone());
                             }
                         }
                         _ => {
-                            for (k, v) in &x {
+                            for (k, v) in x.iter() {
                                 if !y.contains_key(k) {
-                                    out.insert(k.clone(), v.clone());
+                                    out.add(k.clone(), v.clone());
                                 }
                             }
-                            for (k, v) in &y {
+                            for (k, v) in y.iter() {
                                 if !x.contains_key(k) {
-                                    out.insert(k.clone(), v.clone());
+                                    out.add(k.clone(), v.clone());
                                 }
                             }
                         }
                     }
                     let frozen = self.is_frozenset(a);
-                    if tag == binop::BITOR {
-                        if let Some(out) = self.set_union(a, b) {
-                            return Ok(out);
-                        }
-                    }
                     return Ok(self.new_setlike(out, frozen));
                 }
                 if let (Some(x), Some(y)) = (self.big_val(a), self.big_val(b)) {
@@ -11981,12 +11519,6 @@ impl PyHost {
                 return self.get_slice(recv, &lo, &hi, &step);
             }
         }
-        // A `struct_time` indexes as its 9-element sequence (`t[0]` == `tm_year`).
-        if let Some(PyObj::StructTime { fields }) = self.get(recv) {
-            let seq: Vec<Value> = fields.iter().take(9).cloned().collect();
-            let t = self.new_tuple(seq);
-            return self.get_item(&t, idx);
-        }
         match self.get(recv) {
             Some(PyObj::List(l)) | Some(PyObj::Tuple(l)) => {
                 let is_tuple = matches!(self.get(recv), Some(PyObj::Tuple(_)));
@@ -12070,31 +11602,35 @@ impl PyHost {
             Some(PyObj::Range { start, step, .. }) => {
                 let (start, step) = (*start, *step);
                 let len = match self.get(recv) {
-                    Some(PyObj::Range { start, stop, step }) => range_len(*start, *stop, *step),
+                    Some(PyObj::Range { start, stop, step }) => {
+                        range_len_exact(*start, *stop, *step).max(0)
+                    }
                     _ => 0,
                 };
                 // `range` computes its index in arbitrary precision
                 // (`compute_range_item`), so a bignum subscript is simply out of
                 // range rather than an `IndexError: cannot fit 'int' …`.
                 let i = match self.index_fit(idx) {
-                    IndexFit::Fits(n) => n,
+                    IndexFit::Fits(n) => i128::from(n),
                     IndexFit::TooLarge(_) => {
                         return Err("IndexError: range object index out of range".into())
                     }
-                    IndexFit::NotInt => return Err(type_error("range indices must be integers")),
+                    IndexFit::NotInt => return Err(self.range_index_error(idx)),
                 };
                 let k = if i < 0 { i + len } else { i };
                 if k < 0 || k >= len {
                     return Err("IndexError: range object index out of range".into());
                 }
-                Ok(Value::Int(start + k * step))
+                Ok(Value::Int(
+                    (i128::from(start) + k * i128::from(step)) as i64,
+                ))
             }
             Some(PyObj::BigRange { start, stop, step }) => {
                 let (start, stop, step) = (start.clone(), stop.clone(), step.clone());
                 let len = big_range_len(&start, &stop, &step);
                 let i = self
                     .big_val(idx)
-                    .ok_or_else(|| type_error("range indices must be integers"))?;
+                    .ok_or_else(|| self.range_index_error(idx))?;
                 let k = if i < num_bigint::BigInt::from(0) {
                     &i + &len
                 } else {
@@ -12201,6 +11737,100 @@ impl PyHost {
         self.alloc(PyObj::Union { args })
     }
 
+    /// `compute_slice`: `range(start, stop, step)[lo:hi:by]`. The indices are
+    /// those of `_PySlice_GetLongIndices`, which does not limit them to a C
+    /// integer, so an oversized step shows in the result.
+    fn slice_range(
+        &mut self,
+        [start, stop, step]: [num_bigint::BigInt; 3],
+        lo: &Value,
+        hi: &Value,
+        by: &Value,
+    ) -> Result<Value, String> {
+        use num_bigint::BigInt;
+        use num_traits::{Signed, Zero};
+        let len = big_range_len(&start, &stop, &step);
+        let by = self.big_val(by).unwrap_or_else(|| BigInt::from(1));
+        if by.is_zero() {
+            return Err("ValueError: slice step cannot be zero".into());
+        }
+        let (lower, upper) = if by.is_negative() {
+            (BigInt::from(-1), &len - 1)
+        } else {
+            (BigInt::zero(), len.clone())
+        };
+        let bound = |index: Option<BigInt>, default: &BigInt| match index {
+            None => default.clone(),
+            Some(i) if i.is_negative() => (i + &len).max(lower.clone()),
+            Some(i) => i.min(upper.clone()),
+        };
+        let (first, last) = if by.is_negative() {
+            (&upper, &lower)
+        } else {
+            (&lower, &upper)
+        };
+        let from = &start + bound(self.big_val(lo), first) * &step;
+        let to = &start + bound(self.big_val(hi), last) * &step;
+        Ok(self.new_range(from, to, by * step))
+    }
+
+    /// The metadata of `v` when it is a struct sequence of the named type.
+    pub fn struct_seq_meta(&mut self, v: &Value, type_name: &str) -> Option<&mut NtMeta> {
+        let Value::Obj(id) = v else { return None };
+        self.nt_meta
+            .get_mut(id)
+            .filter(|m| m.type_name == type_name)
+    }
+
+    fn range_index_error(&self, idx: &Value) -> String {
+        type_error(&format!(
+            "range indices must be integers or slices, not {}",
+            self.type_name(idx)
+        ))
+    }
+
+    /// The position of the integer `item` in a range. `None` when it is not in it
+    /// or is no integer.
+    pub fn range_position(&self, range: &Value, item: &Value) -> Option<num_bigint::BigInt> {
+        use num_bigint::BigInt;
+        use num_traits::{Signed, Zero};
+        let (start, stop, step) = match self.get(range) {
+            Some(PyObj::Range { start, stop, step }) => {
+                let x = match item {
+                    Value::Int(n) => *n,
+                    Value::Bool(b) => i64::from(*b),
+                    _ => return None,
+                };
+                let (offset, step_wide) = (x as i128 - *start as i128, *step as i128);
+                let k = offset / step_wide;
+                let found = offset % step_wide == 0
+                    && (0..range_len_exact(*start, *stop, *step)).contains(&k);
+                return found.then(|| k.into());
+            }
+            Some(PyObj::BigRange { start, stop, step }) => (start, stop, step),
+            _ => return None,
+        };
+        let offset: BigInt = self.big_val(item)? - start;
+        let k = &offset / step;
+        let found =
+            (&offset % step).is_zero() && !k.is_negative() && k < big_range_len(start, stop, step);
+        found.then_some(k)
+    }
+
+    /// A `range`, in the `i64` form when its bounds fit one.
+    pub fn new_range(
+        &mut self,
+        start: num_bigint::BigInt,
+        stop: num_bigint::BigInt,
+        step: num_bigint::BigInt,
+    ) -> Value {
+        use num_traits::ToPrimitive;
+        self.alloc(match (start.to_i64(), stop.to_i64(), step.to_i64()) {
+            (Some(start), Some(stop), Some(step)) => PyObj::Range { start, stop, step },
+            _ => PyObj::BigRange { start, stop, step },
+        })
+    }
+
     fn get_slice(
         &mut self,
         recv: &Value,
@@ -12208,25 +11838,22 @@ impl PyHost {
         hi: &Value,
         step: &Value,
     ) -> Result<Value, String> {
+        // Slicing a range yields a new range (never materializes).
+        let bounds = match self.get(recv) {
+            Some(PyObj::Range { start, stop, step }) => {
+                Some([(*start).into(), (*stop).into(), (*step).into()])
+            }
+            Some(PyObj::BigRange { start, stop, step }) => {
+                Some([start.clone(), stop.clone(), step.clone()])
+            }
+            _ => None,
+        };
+        if let Some(bounds) = bounds {
+            return self.slice_range(bounds, lo, hi, step);
+        }
         let step = self.as_slice_index(step).unwrap_or(1);
         if step == 0 {
             return Err("ValueError: slice step cannot be zero".into());
-        }
-        // Slicing a range yields a new range (never materializes).
-        if let Some(PyObj::Range {
-            start: rstart,
-            stop: rstop,
-            step: rstep,
-        }) = self.get(recv)
-        {
-            let (rstart, rstep) = (*rstart, *rstep);
-            let len = range_len(rstart, *rstop, rstep);
-            let (i, j) = slice_bounds(lo, hi, step, len, self);
-            return Ok(self.alloc(PyObj::Range {
-                start: rstart.saturating_add(i.saturating_mul(rstep)),
-                stop: rstart.saturating_add(j.saturating_mul(rstep)),
-                step: rstep.saturating_mul(step),
-            }));
         }
         // Slicing a memoryview yields another view of the same buffer
         // (`memory_subscript` → `init_slice`): it starts at element `i` of the
@@ -12890,7 +12517,6 @@ impl PyHost {
         }
         match self.get(v) {
             Some(PyObj::List(l)) | Some(PyObj::Tuple(l)) => Ok(l.clone()),
-            Some(PyObj::StructTime { fields }) => Ok(fields.iter().take(9).cloned().collect()),
             Some(PyObj::Deque { items, .. }) => Ok(items.iter().cloned().collect()),
             Some(PyObj::Bytes(b)) | Some(PyObj::Bytearray(b)) => {
                 Ok(b.iter().map(|&x| Value::Int(x as i64)).collect())
@@ -12912,7 +12538,7 @@ impl PyHost {
                     .collect();
                 Ok(chars)
             }
-            Some(PyObj::Set(s)) | Some(PyObj::Frozenset(s)) => Ok(self.set_ordered_values(v, s)),
+            Some(PyObj::Set(s)) | Some(PyObj::Frozenset(s)) => Ok(self.set_ordered_values(s)),
             Some(PyObj::Dict(d)) => Ok(d.values().map(|(k, _)| k.clone()).collect()),
             Some(PyObj::Range { start, stop, step }) => {
                 let (start, stop, step) = (*start, *stop, *step);
@@ -12992,7 +12618,7 @@ impl PyHost {
             PyObj::Deque { items, .. } => items.len(),
             PyObj::Dict(d) => d.len(),
             PyObj::Set(s) | PyObj::Frozenset(s) => {
-                order = self.set_ordered_values(source, s);
+                order = self.set_ordered_values(s);
                 s.len()
             }
             _ => return None,
@@ -13152,7 +12778,7 @@ impl PyHost {
 
     /// `it.__length_hint__()` for a native container or range iterator: how many
     /// items it still has, 0 for one whose container changed under it.
-    pub fn iter_length_hint(&self, it: &Value) -> Option<Value> {
+    pub fn iter_length_hint(&mut self, it: &Value) -> Option<Value> {
         let Some(PyObj::Iter(state)) = self.get(it) else {
             return None;
         };
@@ -13186,7 +12812,14 @@ impl PyHost {
                 // `len(range)` of what is left, rounded up to whole steps.
                 ((distance.max(0) + step - 1) / step) as usize
             }
-            IterState::BigRangeIter { .. } => return None,
+            IterState::BigRangeIter { cur, stop, step } => {
+                use num_traits::ToPrimitive;
+                let left = big_range_len(cur, stop, step);
+                return Some(match left.to_i64() {
+                    Some(n) => Value::Int(n),
+                    None => self.alloc(PyObj::BigInt(left)),
+                });
+            }
         };
         Some(Value::Int(left as i64))
     }
@@ -13223,13 +12856,6 @@ impl PyHost {
             }
         }
         let state = match self.get(v) {
-            // `time.struct_time` is a tuple subclass, so CPython hands back the
-            // plain tuple iterator.
-            Some(PyObj::StructTime { fields }) => IterState::Seq {
-                items: fields.iter().take(9).cloned().collect(),
-                idx: 0,
-                kind: IterKind::Tuple,
-            },
             Some(PyObj::Str(s)) => {
                 let kind = IterKind::of_str(s);
                 IterState::Seq {
@@ -13354,7 +12980,8 @@ impl PyHost {
                 };
                 if go {
                     let v = *cur;
-                    *cur += *step;
+                    // Past the last `i64` there is nothing before `stop`.
+                    *cur = cur.saturating_add(*step);
                     Some(Value::Int(v))
                 } else {
                     None
@@ -13473,31 +13100,8 @@ impl PyHost {
                     _ => Ok(false),
                 }
             }
-            Some(PyObj::Range { start, stop, step }) => {
-                let (start, stop, step) = (*start, *stop, *step);
-                // O(1) membership: an integer in the arithmetic progression and
-                // within the half-open bounds. Non-integers are never members.
-                let x = match item {
-                    Value::Int(n) => *n,
-                    Value::Bool(b) => *b as i64,
-                    // An integral float equals its integer value (`2.0 in range(5)`);
-                    // a fractional float can never be a member.
-                    Value::Float(f)
-                        if f.fract() == 0.0
-                            && f.is_finite()
-                            && *f >= i64::MIN as f64
-                            && *f <= i64::MAX as f64 =>
-                    {
-                        *f as i64
-                    }
-                    _ => return Ok(false),
-                };
-                let in_bounds = if step > 0 {
-                    x >= start && x < stop
-                } else {
-                    x <= start && x > stop
-                };
-                Ok(in_bounds && (x - start).rem_euclid(step.abs()) == 0)
+            Some(PyObj::Range { .. } | PyObj::BigRange { .. }) => {
+                Ok(self.range_position(container, item).is_some())
             }
             _ => {
                 // `x in y` on something with neither `__contains__` nor
@@ -14357,8 +13961,15 @@ impl PyHost {
             {
                 return Ok(v);
             }
-            if let Some(fields) = self.nt_meta.get(i).map(|m| m.fields.clone()) {
-                if name == "_fields" {
+            if let Some(m) = self.nt_meta.get(i) {
+                let (fields, is_struct_seq) = (m.fields.clone(), m.type_name.contains('.'));
+                if is_struct_seq {
+                    if let Some(n) =
+                        struct_seq_count(name, fields.len(), fields.len() + m.extra.len())
+                    {
+                        return Ok(n);
+                    }
+                } else if name == "_fields" {
                     let items: Vec<Value> =
                         fields.iter().map(|f| self.new_str(f.clone())).collect();
                     return Ok(self.new_tuple(items));
@@ -15581,18 +15192,6 @@ impl PyHost {
                     "AttributeError: '_io.{cls}' object has no attribute '{name}'"
                 ))
             }
-            // `struct_time.tm_year` etc. — read the named field (including the
-            // attribute-only `tm_gmtoff`/`tm_zone`).
-            Some(PyObj::StructTime { fields }) => {
-                if let Some(i) = STRUCT_TIME_FIELDS.iter().position(|f| *f == name) {
-                    if let Some(v) = fields.get(i) {
-                        return Ok(v.clone());
-                    }
-                }
-                Err(format!(
-                    "AttributeError: 'time.struct_time' object has no attribute '{name}'"
-                ))
-            }
             // `re.Pattern` attributes; method names bind as callable methods.
             Some(PyObj::Pattern {
                 pattern,
@@ -15619,7 +15218,7 @@ impl PyHost {
                             _ => unreachable!("matched a Pattern above"),
                         };
                         let mut d: DictMap = DictMap::default();
-                        for (n, i) in self.regexes[id].named_groups() {
+                        for (n, i) in self.regexes[id].named_groups().to_vec() {
                             let k = self.new_str(n.clone());
                             d.insert(PKey::Str(n), (k, Value::Int(i as i64)));
                         }
@@ -15645,6 +15244,7 @@ impl PyHost {
                 string,
                 text,
                 spans,
+                lastindex,
                 named,
                 pos,
                 endpos,
@@ -15652,17 +15252,11 @@ impl PyHost {
             }) => match name {
                 "string" => Ok(string.clone()),
                 "re" => Ok(re.clone()),
-                // The group that CLOSED last: the outer one of nested groups (see
-                // `PyRegex::last_closed_group`), not the highest-numbered one.
-                "lastindex" => Ok(self
-                    .match_last_group(re, spans)
-                    .map(|i| Value::Int(i as i64))
-                    .unwrap_or(Value::Undef)),
+                "lastindex" => Ok(lastindex.map_or(Value::Undef, |i| Value::Int(i as i64))),
                 // The NAME of the `lastindex` group, `None` when that group is
                 // unnamed or no group matched.
                 "lastgroup" => {
-                    let last = self.match_last_group(re, spans);
-                    let name = last.and_then(|i| named.iter().find(|(_, g)| *g == i));
+                    let name = lastindex.and_then(|i| named.iter().find(|(_, g)| *g == i));
                     Ok(match name {
                         Some((n, _)) => self.new_str(n.clone()),
                         None => Value::Undef,
@@ -23117,26 +22711,33 @@ impl PyHost {
                         Some(file) => file.to_string(),
                         None => self.module_filename(f.module),
                     };
-                    let cols = if f.span.is_some() && f.span.is_one_line() {
-                        let text = self.source_line(f.module, f.span.line).unwrap_or_default();
-                        let byte_of = |col: u32| -> u32 {
-                            text.chars()
-                                .take(col as usize)
-                                .map(|c| c.len_utf8() as u32)
-                                .sum()
-                        };
-                        Some((byte_of(f.span.start), byte_of(f.span.end)))
-                    } else {
-                        None
-                    };
-                    (file, f.line, f.name.to_string(), cols)
+                    (file, f.line, f.name.to_string(), self.byte_extent(f))
                 })
                 .chain(tail)
                 .collect(),
         )
     }
 
-    /// `(filename, scope, line, caret start, caret end)` for each pythonrs
+    /// Where the expression `f` was executing starts and ends, its columns as
+    /// UTF-8 byte offsets.
+    fn byte_extent(&self, f: &TbFrame) -> Option<Extent> {
+        let byte_of = |line: u32, col: u32| -> u32 {
+            let text = self.source_line(f.module, line).unwrap_or_default();
+            text.chars()
+                .map(|c| c.len_utf8() as u32)
+                // Past the end of the text, or with no source, a column is a byte.
+                .chain(std::iter::repeat(1))
+                .take(col as usize)
+                .sum()
+        };
+        f.span.is_some().then(|| Extent {
+            start: byte_of(f.span.line, f.span.start),
+            end_line: f.span.end_line,
+            end: byte_of(f.span.end_line, f.span.end),
+        })
+    }
+
+    /// `(filename, scope, line, caret start, end line, caret end)` for each pythonrs
     /// frame `exc` was caught through, outermost first, the columns as UTF-8
     /// byte offsets: what a CPython traceback for the exception is built from.
     /// A frame with no caret span covers its whole source line, which
@@ -23202,17 +22803,16 @@ impl PyHost {
                     Some(file) => file.to_string(),
                     None => self.module_filename(f.module),
                 };
-                let text = self.source_line(f.module, f.line).unwrap_or_default();
-                let byte_of = |col: usize| -> u32 {
-                    text.chars().take(col).map(|c| c.len_utf8() as u32).sum()
-                };
-                let (start, end) = if f.span.is_some() && f.span.is_one_line() {
-                    (byte_of(f.span.start as usize), byte_of(f.span.end as usize))
-                } else {
-                    let lead = text.len() - text.trim_start().len();
-                    (lead as u32, text.trim_end().len() as u32)
-                };
-                (file, f.name.to_string(), f.line, start, end.max(start))
+                let at = self.byte_extent(f).unwrap_or_else(|| {
+                    let text = self.source_line(f.module, f.line).unwrap_or_default();
+                    Extent {
+                        start: (text.len() - text.trim_start().len()) as u32,
+                        end_line: f.line,
+                        end: text.trim_end().len() as u32,
+                    }
+                });
+                let name = f.name.to_string();
+                (file, name, f.line, at.start, at.end_line, at.end)
             })
             .collect()
     }
@@ -23473,27 +23073,14 @@ impl PyHost {
             }
             out.push_str(&crate::tbcolor::file_line(&filename, f.line, Some(&f.name)));
             // Code compiled from a string has no file to read its line from.
-            let text = match f.file {
-                Some(_) => None,
-                None => self.source_line(f.module, f.line),
-            };
-            if let Some(text) = text.as_deref() {
-                let stripped = text.trim();
-                if !stripped.is_empty() {
-                    let line = format!("    {stripped}");
-                    let carets = if f.span.line == f.line {
-                        caret_line(text, f.span)
-                    } else {
-                        None
-                    };
-                    match carets {
-                        Some(carets) => {
-                            let (line, carets) = crate::tbcolor::source_and_carets(&line, &carets);
-                            out.push_str(&format!("{line}\n{carets}\n"));
-                        }
-                        None => out.push_str(&format!("{line}\n")),
-                    }
-                }
+            if f.file.is_none() {
+                let located = f.span.is_some() && f.span.line == f.line;
+                let end_line = if located { f.span.end_line } else { f.line };
+                let lines: Vec<String> = (f.line..=end_line)
+                    .map(|n| self.source_line(f.module, n).unwrap_or_default())
+                    .collect();
+                let span = located.then_some(f.span);
+                out.push_str(&frame_source::frame_source(&lines, span));
             }
         }
         flush(&mut out, count);
@@ -23661,87 +23248,6 @@ impl PyHost {
         std::mem::swap(&mut self.cur_module, &mut c.module);
         c
     }
-}
-
-/// Build the CPython-style caret line underlining `span` beneath the displayed
-/// (stripped, 4-space-indented) source `text`, or `None` when CPython omits it.
-///
-/// Columns in `span` are character offsets into the ORIGINAL `text`; the display
-/// strips leading whitespace, so offsets shift left by the indent. Rules ported
-/// from CPython `traceback.py`:
-/// - a `suppress` span (an `x = f(...)` / `return f(...)` call that raised) is
-///   hidden;
-/// - a span with a sub-anchor (`~^~` binop, `~~~^^^` subscript/call) is shown;
-/// - a plain span is shown only if something precedes or follows it on the line
-///   (so a span covering the whole statement — e.g. `None.foo` — is hidden);
-/// - the anchor sub-range renders `^`, the rest of the span `~`; a plain span
-///   renders entirely `^`.
-fn caret_line(text: &str, span: Span) -> Option<String> {
-    if !span.is_some() {
-        return None;
-    }
-    let lead = text.chars().take_while(|c| c.is_whitespace()).count() as u32;
-    // CPython hides a `return f(...)` / `x = f(...)` call only when that
-    // statement is the FIRST on its line: it re-parses the displayed line and
-    // tests `tree.body[0]`, so `def g(): return f(x)` or `if c: y = f(x)` —
-    // whose first statement is the `def`/`if` — keep their carets.
-    if span.suppress {
-        let prefix: String = text
-            .chars()
-            .skip(lead as usize)
-            .take(span.start.saturating_sub(lead) as usize)
-            .collect();
-        let p = prefix.trim_end();
-        let is_ident = |s: &str| {
-            let mut cs = s.chars();
-            cs.next().is_some_and(|c| c == '_' || c.is_alphabetic())
-                && cs.all(|c| c == '_' || c.is_alphanumeric())
-        };
-        let leads_line = p == "return"
-            || p.strip_suffix('=')
-                .is_some_and(|target| is_ident(target.trim_end()));
-        // CPython compares the call's AST offsets, which count UTF-8 BYTES,
-        // with the instruction's, which count characters — so any non-ASCII
-        // text up to the end of the call makes them disagree and the carets
-        // stay (`x = f("é")` shows them).
-        let ascii = text
-            .chars()
-            .skip(lead as usize)
-            .take(span.end.saturating_sub(lead) as usize)
-            .all(|c| c.is_ascii());
-        if leads_line && ascii {
-            return None;
-        }
-    }
-    let stripped_len = text.trim().chars().count() as u32;
-    // Offsets relative to the stripped (displayed) line.
-    let start = span.start.saturating_sub(lead);
-    let end = span.end.saturating_sub(lead).min(stripped_len);
-    if end <= start {
-        return None;
-    }
-    let has_anchor = span.has_anchor();
-    let a0 = span.anchor_start.saturating_sub(lead);
-    let a1 = span.anchor_end.saturating_sub(lead);
-    // Show/hide: anchored spans always show; a plain span shows only when it does
-    // not cover the whole stripped line.
-    let show = has_anchor || start > 0 || end < stripped_len;
-    if !show {
-        return None;
-    }
-    let primary = if has_anchor { '~' } else { '^' };
-    let mut carets = String::from("    ");
-    for col in 0..end {
-        let c = if col < start {
-            ' '
-        } else if has_anchor && col >= a0 && col < a1 {
-            '^'
-        } else {
-            primary
-        };
-        carets.push(c);
-    }
-    Some(carets)
 }
 
 /// Build a suspended generator whose body is `chunk`, run in a frame with the
@@ -23913,12 +23419,11 @@ pub fn warn_unawaited_coroutines() {
             .filter(|g| g.kind == GenKind::Coroutine && !g.started && !g.done)
             .map(|g| {
                 let (module, line) = g.created_at;
-                (
-                    g.func_name.clone(),
-                    h.module_filename(module),
-                    line,
-                    h.source_line(module, line),
-                )
+                let (file, source) = match &g.created_file {
+                    Some(file) => (file.to_string(), None),
+                    None => (h.module_filename(module), h.source_line(module, line)),
+                };
+                (g.func_name.clone(), file, line, source)
             })
             .collect()
     });
@@ -24034,6 +23539,7 @@ fn make_gen_kind(
             def_id: None,
             delegate: None,
             created_at: h.frames.last().map_or((0, 0), |f| (f.module, f.line)),
+            created_file: h.frames.last().and_then(|f| f.file.clone()),
             gc: gc::GcContext::default(),
         });
         id
@@ -25844,14 +25350,21 @@ fn resolve_relative_anchor(pkg: &str, level: usize) -> Result<String, String> {
     Ok(bits.join("."))
 }
 
-/// The uncached import resolution: native inline arms, then the vendored CPython
-/// stdlib `.py` shipped in `pylib/` (run on pythonrs itself), then — only in the
-/// default build and only until the native C-accelerator floor is complete — the
-/// `stdlib-ffi` bridge.
+/// The counts a struct sequence type carries: its items, and those plus the
+/// fields that are attributes only.
+fn struct_seq_count(name: &str, items: usize, fields: usize) -> Option<Value> {
+    Some(Value::Int(match name {
+        "n_sequence_fields" => items as i64,
+        "n_fields" => fields as i64,
+        "n_unnamed_fields" => 0,
+        _ => return None,
+    }))
+}
+
 /// Build a CPython "struct sequence" — a tuple that also answers by field name
 /// and reprs as `name(field=value, …)`. `sys.version_info`, `sys.float_info` and
 /// friends are all this shape, and code both indexes and attribute-reads them.
-fn struct_seq(h: &mut PyHost, type_name: &str, fields: Vec<(&str, Value)>) -> Value {
+pub fn struct_seq(h: &mut PyHost, type_name: &str, fields: Vec<(&str, Value)>) -> Value {
     let names: Vec<String> = fields.iter().map(|(k, _)| k.to_string()).collect();
     let vals: Vec<Value> = fields.into_iter().map(|(_, v)| v).collect();
     let t = h.new_tuple(vals);
@@ -26456,46 +25969,8 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
                 ),
             ]
         }),
-        // `time` — wall-clock, monotonic, and broken-down-time functions. The
-        // calendar conversions (`gmtime`/`localtime`/`strftime`/`mktime`) delegate
-        // to libc (the real C accelerator); `time()`/`monotonic()`/`sleep()` use
-        // Rust's `std::time`. Native because CPython's `time` is a C module.
-        "time" => with_host(|h| {
-            const FNS: &[&str] = &[
-                "time",
-                "time_ns",
-                "monotonic",
-                "monotonic_ns",
-                "perf_counter",
-                "perf_counter_ns",
-                "process_time",
-                "process_time_ns",
-                "sleep",
-                "gmtime",
-                "localtime",
-                "mktime",
-                "strftime",
-                "struct_time",
-                "asctime",
-                "ctime",
-            ];
-            let mut out: Vec<(&str, Value)> = FNS
-                .iter()
-                .map(|f| (*f, h.alloc(PyObj::Builtin(format!("time.{f}")))))
-                .collect();
-            let (tz, alt, daylight, name_std, name_dst) = crate::builtins::tz_info();
-            out.push(("timezone", Value::Int(tz)));
-            out.push(("altzone", Value::Int(alt)));
-            out.push(("daylight", Value::Int(daylight)));
-            let n0 = h.new_str(name_std);
-            let n1 = h.new_str(name_dst);
-            let tzname = h.new_tuple(vec![n0, n1]);
-            out.push(("tzname", tzname));
-            out
-        }),
-        // `re` — regular expressions, backed natively by `src/regexpr.rs` (the
-        // linear-time `regex` crate, with `fancy_regex` taking the patterns that
-        // need look-around or backreferences). `Scanner` is CPython's own Python
+        "time" => with_host(crate::stdlib::pytime::entries),
+        // `re` — regular expressions, backed natively by `src/regexpr.rs`. `Scanner` is CPython's own Python
         // class, run from `stdlib::pyre` on top of the native `Pattern.scanner`.
         "re" => {
             let mut entries = with_host(|h| {
@@ -26815,6 +26290,17 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
                 "isclose",
                 "remainder",
                 "lcm",
+                "dist",
+                "fma",
+                "fmax",
+                "fmin",
+                "frexp",
+                "isnormal",
+                "issubnormal",
+                "modf",
+                "nextafter",
+                "signbit",
+                "ulp",
             ];
             let mut out: Vec<(&str, Value)> = vec![
                 ("pi", Value::Float(std::f64::consts::PI)),
@@ -27034,7 +26520,7 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
             let stdlib_module_names = {
                 let mut items = SetMap::default();
                 for n in stdlib_module_names() {
-                    items.insert(PKey::Str(n.clone()), h.new_str(n.clone()));
+                    items.add(PKey::Str(n.clone()), h.new_str(n.clone()));
                 }
                 h.new_frozenset(items)
             };

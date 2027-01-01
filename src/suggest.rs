@@ -436,7 +436,7 @@ fn name_tokens(code: &str) -> Option<Vec<NameAt>> {
                 end_col: token.end_col,
             }),
             Tok::FString(raw, is_raw) | Tok::TString(raw, is_raw) => {
-                let end = starts[token.line as usize - 1] + token.end_col as usize;
+                let end = starts[token.end_line as usize - 1] + token.end_col as usize;
                 let body = string_body_start(&chars, end, raw)?;
                 let line = starts.partition_point(|&s| s <= body);
                 let body =
@@ -638,7 +638,7 @@ impl FieldScan {
                 }
                 // A string nested in the field is split into its parts too.
                 Tok::FString(raw, is_raw) | Tok::TString(raw, is_raw) => {
-                    let end = starts[token.line as usize - 1] + token.end_col as usize;
+                    let end = starts[token.end_line as usize - 1] + token.end_col as usize;
                     let Some(body) = string_body_start(&text_chars, end, raw) else {
                         return false;
                     };
@@ -671,7 +671,7 @@ fn compiles_as_command(code: &str) -> bool {
 
 /// `textwrap.dedent` (3.14): remove the leading whitespace every non-blank
 /// line shares, and empty the whitespace-only lines.
-fn dedent(text: &str) -> String {
+pub fn dedent(text: &str) -> String {
     use crate::builtins::is_py_space;
     let lines: Vec<&str> = text.split('\n').collect();
     let blank = |l: &str| !l.is_empty() && l.chars().all(is_py_space);

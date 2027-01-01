@@ -100,22 +100,22 @@ pub struct Keyword {
     pub span: Option<(u32, u32, u32, u32)>,
 }
 
-/// A source span for traceback carets: character columns within a 1-based
-/// `line`. `line == 0` marks "no span" (synthetic/desugared nodes). When
-/// `anchor_end > anchor_start`, the `[anchor_start, anchor_end)` sub-range
-/// renders the secondary caret `^` and the rest of `[start, end)` renders the
-/// primary caret `~` — CPython's `~^~` binary-op and `~~~^^^` subscript/call
-/// anchoring. With no anchor the whole `[start, end)` renders `^`.
+/// A source span for traceback carets: 1-based lines and character columns.
+/// `line == 0` marks "no span" (synthetic/desugared nodes). When the anchor is
+/// not empty, the range from (`anchor_line`, `anchor_start`) to
+/// (`anchor_end_line`, `anchor_end`) renders the secondary caret `^` and the
+/// rest of the span the primary caret `~` — CPython's `~^~` binary-op and
+/// `~~~^^^` subscript/call anchoring. With no anchor the whole span renders `^`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Span {
     pub line: u32,
-    /// The line the node ends on: `line` for every caret span. Only the
-    /// spans that locate a compile-time error (a misplaced `yield`/`await`,
-    /// a comprehension, an assignment expression) may run past `line`.
+    /// The line the node ends on.
     pub end_line: u32,
     pub start: u32,
     pub end: u32,
+    pub anchor_line: u32,
     pub anchor_start: u32,
+    pub anchor_end_line: u32,
     pub anchor_end: u32,
     /// This op is the direct call value of an `x = f(...)` / `return f(...)`
     /// statement, whose caret CPython suppresses when the call raises.
@@ -128,19 +128,17 @@ impl Span {
         end_line: 0,
         start: 0,
         end: 0,
+        anchor_line: 0,
         anchor_start: 0,
+        anchor_end_line: 0,
         anchor_end: 0,
         suppress: false,
     };
     pub fn is_some(&self) -> bool {
         self.line != 0
     }
-    /// A span within one line, which is what a traceback caret can draw.
-    pub fn is_one_line(&self) -> bool {
-        self.end_line == self.line
-    }
     pub fn has_anchor(&self) -> bool {
-        self.anchor_end > self.anchor_start
+        (self.anchor_end_line, self.anchor_end) > (self.anchor_line, self.anchor_start)
     }
 }
 
@@ -290,6 +288,8 @@ pub struct ExceptHandler {
     pub body: Vec<Stmt>,
     /// `except*` (exception groups).
     pub star: bool,
+    /// The clause's extent, as [`Stmt::span`] has it.
+    pub span: Option<(u32, u32, u32, u32)>,
 }
 
 /// One `with` item: `context_expr [as optional_vars]`.

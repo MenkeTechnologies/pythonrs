@@ -163,6 +163,42 @@ fn span_error(msg: &str, sp: Span) -> String {
     symtable_error(&msg, (sp.line, sp.start + 1, sp.end_line, sp.end + 1))
 }
 
+/// `check_name`: `__debug__` can be neither bound nor deleted, by name or as an
+/// attribute. `verb` is `assign to` or `delete`.
+fn check_name(name: &str, verb: &str, sp: Span) -> Result<(), String> {
+    if name == "__debug__" {
+        return Err(span_error(&format!("cannot {verb} __debug__"), sp));
+    }
+    Ok(())
+}
+
+/// `check_keywords`.
+fn check_keywords(keywords: &[Keyword]) -> Result<(), String> {
+    for k in keywords {
+        check_bound(k.name.as_deref().unwrap_or(""), k.span)?;
+    }
+    Ok(())
+}
+
+/// The names an import binds.
+fn check_aliases(names: &[Alias]) -> Result<(), String> {
+    for a in names {
+        check_bound(a.asname.as_ref().unwrap_or(&a.name), a.span)?;
+    }
+    Ok(())
+}
+
+/// [`check_name`] for a name a statement part binds, at the parser's position.
+fn check_bound(name: &str, at: Option<(u32, u32, u32, u32)>) -> Result<(), String> {
+    match at {
+        Some(at) if name == "__debug__" => Err(symtable_error(
+            "SyntaxError: cannot assign to __debug__",
+            at,
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Check the bounds and defaults of a type-parameter list.
 fn type_params(params: &[TypeParam]) -> Result<(), String> {
     for p in params {
@@ -358,6 +394,7 @@ impl Table {
             } => {
                 match target.unspanned() {
                     Expr::Name(n) => {
+                        check_name(n, "assign to", target.span())?;
                         let flag = if value.is_some() {
                             ANNOT | LOCAL
                         } else {
@@ -430,6 +467,7 @@ impl Table {
                 for d in decorators {
                     self.expr(d, b)?;
                 }
+                check_keywords(keywords)?;
                 let header = bases.iter().chain(keywords.iter().map(|k| &k.value));
                 if type_parameters.is_empty() {
                     header.into_iter().try_for_each(|e| self.expr(e, b))?;
@@ -444,7 +482,7 @@ impl Table {
             StmtKind::Return(Some(e)) => self.expr(e, b)?,
             StmtKind::Delete(targets) => {
                 for t in targets {
-                    self.store(t, b)?;
+                    self.target(t, "delete", b)?;
                 }
             }
             StmtKind::Global(names) => self.declare(names, GLOBAL, s.span, b)?,
@@ -489,14 +527,19 @@ impl Table {
                     self.body(&c.body, b)?;
                 }
             }
-            StmtKind::ImportFrom { module, level, .. } => {
-                self.check_import_from(module.as_deref(), *level, s.span)?
+            StmtKind::ImportFrom {
+                module,
+                level,
+                names,
+            } => {
+                self.check_import_from(module.as_deref(), *level, s.span)?;
+                check_aliases(names)?;
             }
+            StmtKind::Import(names) => check_aliases(names)?,
             StmtKind::Return(None)
             | StmtKind::Pass
             | StmtKind::Break
             | StmtKind::Continue
-            | StmtKind::Import(_)
             | StmtKind::BindTypeParams { .. } => {}
         }
         Ok(())
@@ -576,18 +619,29 @@ impl Table {
         Ok(())
     }
 
+    fn store(&mut self, t: &Expr, b: &mut Block) -> Result<(), String> {
+        self.target(t, "assign to", b)
+    }
+
     /// An assignment or `del` target: a name is bound, and the object of an
     /// attribute or subscript target is read.
-    fn store(&mut self, t: &Expr, b: &mut Block) -> Result<(), String> {
+    fn target(&mut self, t: &Expr, verb: &str, b: &mut Block) -> Result<(), String> {
         crate::stack::enter_compile()?;
         match t.unspanned() {
-            Expr::Name(n) => b.add(n, LOCAL),
+            Expr::Name(n) => {
+                check_name(n, verb, t.span())?;
+                b.add(n, LOCAL);
+            }
+            Expr::Attribute(object, attr) => {
+                check_name(attr, verb, t.span())?;
+                self.expr(object, b)?;
+            }
             Expr::Tuple(xs) | Expr::List(xs) => {
                 for x in xs {
-                    self.store(x, b)?;
+                    self.target(x, verb, b)?;
                 }
             }
-            Expr::Starred(x) => self.store(x, b)?,
+            Expr::Starred(x) => self.target(x, verb, b)?,
             other => self.expr(other, b)?,
         }
         Ok(())
@@ -646,7 +700,10 @@ impl Table {
             }
             // The body is a block of its own, and one that can hold no
             // declaration; only the defaults are evaluated here.
-            Expr::Lambda { params, .. } => self.defaults(params, b)?,
+            Expr::Lambda { params, body } => {
+                self.defaults(params, b)?;
+                self.expr(body, &mut Block::default())?;
+            }
             Expr::ListComp(..) | Expr::SetComp(..) | Expr::GenExp(..) | Expr::DictComp(..) => {
                 let (elts, comps) = comprehension_parts(e.unspanned());
                 self.comprehension(&elts, comps, b)?;
@@ -691,6 +748,7 @@ impl Table {
                 args,
                 keywords,
             } => {
+                check_keywords(keywords)?;
                 self.expr(func, b)?;
                 for a in args {
                     self.expr(a, b)?;
@@ -746,7 +804,18 @@ impl Table {
         for t in targets {
             b.add(&t, LOCAL);
         }
-        Ok(())
+        // What the comprehension's own block binds stays in it.
+        let mut own = Block::default();
+        for (i, c) in comps.iter().enumerate() {
+            self.store(&c.target, &mut own)?;
+            if i > 0 {
+                self.expr(&c.iter, &mut own)?;
+            }
+            for cond in &c.ifs {
+                self.expr(cond, &mut own)?;
+            }
+        }
+        elts.iter().try_for_each(|e| self.expr(e, &mut own))
     }
 }
 

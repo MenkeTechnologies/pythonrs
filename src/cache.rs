@@ -186,7 +186,10 @@ use std::path::PathBuf;
 /// holds its type parameters, and a `type` alias carries their bounds and
 /// defaults. Decorators are evaluated before what they decorate, and
 /// `BUILD_CLASS` takes `metaclass` among its keywords.
-const SCHEMA: u64 = 64;
+/// v65: the source of a comprehension or generator expression is an iterator
+/// before its body starts, and `CALL_INTRINSIC` builds what a literal or a
+/// display needs from a builtin.
+const SCHEMA: u64 = 65;
 
 /// The shard's INDEX: everything a lookup needs, and nothing it does not.
 ///

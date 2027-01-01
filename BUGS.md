@@ -2,13 +2,49 @@
 
 pythonrs is Python lowered to fusevm (bytecode VM + Cranelift JIT), with a PyHost
 object heap. It runs a large, real subset of Python 3 correctly (verified
-byte-for-byte against CPython 3.14.6 on the example corpus). This file is the
+byte-for-byte against CPython 3.15 on the example corpus). This file is the
 honest list of what is **not** yet covered, so nobody mistakes a gap for a bug
 fixed. Every line below was re-checked against the **default-build** binary
 (`cargo build` — default features, so the `stdlib-ffi` bridge is ON) before being
 written.
 
 ## Implemented (previously listed here as gaps)
+
+- **Sets reproduce CPython's table through removals.** A set was an ordered
+  list replayed as if a removed element had never been there, so `discard`,
+  `remove`, `pop`, `-=`, `^` and a large `a - b` could leave another iteration
+  order, and each removal rebuilt the list (quadratic). `src/host/pyset.rs`
+  ports `setobject.c`: slots, dummies, linear probes, resizing and `pop`'s
+  finger.
+- **`re` has its own matcher.** Look-around, back-references, conditionals,
+  atomic groups and possessive repeats went to an engine that refused some
+  patterns CPython runs (`(?=a)*`, `\012`) and answered others differently
+  (`lastindex` of a group closed in a look-ahead, `re.A | re.I` beside a
+  look-around, a scanner's `match()` after an empty match). `src/sre_parse.rs`
+  is `re._parser`, and `src/sre.rs` matches as `_sre.c` does, a `regex-automata`
+  automaton still taking the patterns whose answer it cannot change.
+- **`except` checks the type it names.** A clause naming an undefined variable
+  swallowed the `NameError` and went on to the next clause, and `except 5:` or
+  `except* ExceptionGroup:` never raised their `TypeError`.
+- **`range` with bounds or a step past 64 bits** slices, compares, iterates,
+  searches and reverses; `range.index`/`count`/`in` compare a non-`int` item
+  by item, as `_PySequence_IterSearch` does.
+- **Tracebacks show every line of an instruction**, with `...<N lines>...` for
+  the long ones, and the instruction blamed is the one that raised: `GET_ITER`
+  of a comprehension's source, `IMPORT_FROM`, an unpacking display, `not`/`and`.
+- **Binding errors.** `lambda: x := 1`, `assert x := 1`, `assert x = 1` and
+  every way of binding `__debug__` have CPython's message and extent.
+- **`c.d: int` and `c[i]: int` evaluate `c` and `i`.**
+- **`time` is complete and native** (`src/stdlib/pytime.rs`): the `clock_*`
+  functions and constants, `get_clock_info`, `strptime`, `tzset` and the
+  argument checks. `process_time` and `thread_time` were wall-clock time.
+  `struct_time` is a tuple: it slices, orders and hashes as one.
+- **`math` floating-point functions are native** (`src/stdlib/pymath.rs`):
+  `frexp`, `modf`, `nextafter`, `ulp`, `fma`, `fmax`, `fmin`, `dist`,
+  `signbit`, `isnormal`, `issubnormal`. `prod` and `sumprod` use the items'
+  own arithmetic, and the logarithms take an `int` past the `float` range.
+- **Rebinding `tuple`, `int` or `complex`** no longer breaks `(1, *xs)`, a
+  large integer literal or a complex literal.
 
 - **A container shared with code CPython runs is one object.** A callback was
   given a fresh copy of every `list`, `dict`, `set`, `bytearray` and `deque` it
@@ -1358,8 +1394,7 @@ written.
   Floats, complex numbers and tuples of numbers join ints as reproducibly
   ordered, and `set.pop()` takes the first element in iteration order rather
   than the last inserted. A 400-case differential run over displays and merges
-  matches CPython 3.14 on all 1,600 lines (1,298 differed before). Removal is
-  what remains (see "`set` iteration order after an element is removed").
+  matches CPython 3.14 on all 1,600 lines (1,298 differed before).
 - **`float` `repr` breaks a shortest-digit tie to even.** Rust `std`'s shortest
   formatter rounds an exact tie between two equally short round-tripping
   decimals up, so `2113325745016023.2` (the double `…023.25`) printed as
@@ -3102,13 +3137,6 @@ written.
 - **A code object's name tables are empty.** `co_names`, `co_consts` and
   `co_cellvars` are `()`, a variable captured by a nested function is listed in
   `co_varnames`, and `co_code` does not exist.
-- **`m.lastindex` / `m.lastgroup` for a group closed inside a look-ahead.**
-  Neither engine reports the order in which groups closed, so `lastindex` is
-  rebuilt from the result: the group ending last, ties going to the group whose
-  `)` comes later in the pattern (`PyRegex::last_closed_group`). A look-ahead
-  closes its groups early but ends them late, so `re.match(r'(?=(ab))(a)',
-  'ab').lastindex` is 1 here and 2 in CPython.
-
 - **A bridged exception's CPython traceback is synthesized.** An exception
   crossing into CPython gets real traceback objects built from the frames it
   was caught (or unwound) through, and `sys.exc_info()` on the CPython side
@@ -3483,10 +3511,8 @@ module then raises `ModuleNotFoundError`.
   pythonrs's own code works, and only the second kind is evidence about the port.
   `module_ffi_fallback` covers exactly `math`, `collections`, `functools` and
   `contextlib`; `re` is not in that list, so a miss on the native namespace is a
-  hard `AttributeError` and never defers. Checking against CPython 3.14.6:
-  `hasattr(itertools, 'batched')` is `False` here and `True` there. `re` is the Rust `regex`/`fancy_regex` engines behind
-  `src/regexpr.rs`, and its remaining gaps are listed under "Standard library —
-  `re`" below.
+  hard `AttributeError` and never defers. `re` is described under "Standard
+  library — `re`" below.
 - **FFI-boundary integration** — crossing the bridge with a pythonrs object.
   Working: `class C(enum.Enum)` (and other Foreign-base classes) are built by the
   real metaclass via CPython `types.new_class`, so members/`.name`/`.value`,
@@ -3542,8 +3568,8 @@ module then raises `ModuleNotFoundError`.
 
 ### Standard library — `re`
 
-`re` is native (see the entry above): the Rust `regex` engine, with
-`fancy_regex` taking the patterns that need look-around or backreferences.
+`re` is native (see the entry above): `src/sre.rs`, a port of `_sre.c`'s
+matching, with a `regex-automata` automaton for the patterns it answers alike.
 
 **Implemented (previously a silent wrong answer): every reported position is a
 CODEPOINT index, not a byte offset.** Both engines index a `&str` by byte, and
@@ -3576,28 +3602,6 @@ that boundary. Regression test: `re_positions_count_codepoints_not_bytes` in
 `tests/stdlib.rs`, and the `regex` mode of `parity-fuzz`, whose subjects mix
 1-, 2-, 3- and 4-byte characters in one string so that neither `byte == char`
 nor `byte == k*char` can carry a wrong implementation.
-
-Still open:
-- **A pattern CPython accepts that neither engine runs raises.** The
-  pattern passes the `re._parser` port (see Implemented) and then fails in
-  the engine, as a position-less `PatternError` carrying the engine's own
-  message: a repeated look-around (`re.compile('(?=a)*')`, `error:
-  look-around, including look-ahead and look-behind, is not supported`) and
-  a three-digit octal escape (`\012`, which the rewrite hands the engine as
-  a back-reference, `error: backreferences are not supported`) compile in
-  CPython.
-- **`re.ASCII | re.IGNORECASE` on a pattern the backtracking engine takes
-  folds a literal `k`/`s` to U+212A KELVIN SIGN / U+017F LONG S.** On the
-  linear-time engine this is fixed (see Implemented); `fancy_regex` cannot turn
-  Unicode off, so a pattern with look-around or a backreference keeps the
-  Unicode `(?i)` for an ASCII `k`/`s`: `re.findall(r'(?=k)k', 'KK',
-  re.A | re.I)` is `['K', 'K']` here, `['K']` in CPython.
-- **`SRE_Scanner.match()` after an empty match ends the scan.** `_sre.c` then
-  requires the next match at the same place to be non-empty and tries the
-  pattern's other alternatives for one; the engines cannot be asked for that,
-  so `re.compile(r'x*|a').scanner('a')` answers `match()` with `None` where
-  CPython finds `'a'`. `search()` (and so `finditer`, `findall`, `sub`,
-  `split`) resumes one character on, which is what CPython's search does too.
 
 ### `hash()` values: what is reproduced, and what cannot be
 
@@ -3652,33 +3656,6 @@ six older `hash(` sites only compare `hash(x) == hash(y)`, a shape any
 self-consistent hash satisfies — which is why a hash that matched CPython for no
 type at all went unnoticed.
 
-### `set` iteration order after an element is removed
-
-`setobject.c`'s table is reproduced by REPLAY (`host.rs`, `SetTable`): a set
-keeps its elements in an order that, inserted one by one into a table of a
-recorded starting size, lands each in CPython's slot. That covers every way a
-set is BUILT — `.add()`, `set(iterable)`, constant and starred displays, the
-presizing set/dict merges (`set(s)`, `.copy()`, `|`, `|=`, `.update()`), and
-`&`, `&=` and the fresh-set path of `-` — for elements whose hash is
-reproducible (ints, floats, complex, tuples of those). It does not cover
-REMOVAL. CPython leaves a dummy in a removed element's slot, which later
-probes step over and a resize later drops, and `.pop()` resumes from a search
-finger. pythonrs replays a set that has lost elements as if they had never
-been inserted, so a set shaped by `.discard()`/`.remove()`/`.pop()`/`-=`, by
-`a - b` when `a` is over four times `b`'s size (a copy of `a` with `b`'s
-elements deleted), or by `^` with shared elements can iterate differently:
-
-```
-a = set([14, 275, 22, 264, 205, 278, 288, 62, 251, 47, 353, 85])
-a - {275, 234}   # CPython [..., 85, 22, 278, 251, 62]
-                 # pythonrs [..., 85, 278, 22, 251, 62]
-```
-
-A 300-case differential run over `&`, `-`, `^`, `.intersection`,
-`.difference`, discards, `-=` and `pop` differs from CPython 3.14 on 114 of its
-1,500 output lines (942 before the merge layouts were modelled). Closing it
-means recording deletions — the dummies and `pop`'s finger — in the replay.
-
 ### Open divergences found by round-3 protocol probing
 
 Round 2 probed values -- numbers, strings, containers, exception text. Round 3
@@ -3697,23 +3674,20 @@ entry. These remain open:
   (`--no-default-features` only; the bridge build uses CPython's). `__parameters__`
   lists a `TypeVarTuple` bare where CPython shows `typing.Unpack[Ts]`, and
   `evaluate_value` is absent.
-- **A failing `__set_name__`/`__init_subclass__` lacks CPython's hint.** 3.15
-  adds `Note: this exception may have been caused by 'B.__init_subclass__' …
-  not calling 'super().__init_subclass__()'` to a keyword refused there.
+- **A failing `__set_name__` lacks CPython's note** (`Error calling
+  __set_name__ on 'D' instance 'a' in 'B'`).
 - **`RuntimeError: generator raised StopIteration` shows a bare
   `StopIteration()` as its cause** when a subclass instance was raised.
 - **`locals()` omits `__class__`** in a method that uses `super()`.
-- **Compile-time errors CPython raises that pythonrs accepts, or words
-  differently.** Measured against 3.15.3, each compiles here: binding
-  `__debug__` by assignment, parameter, `del`, keyword argument or `import … as` (`cannot
-  assign to __debug__`). `x = (yield) = 1` reads `assignment to yield
-  expression not possible` at the parentheses where CPython reads `cannot
-  assign to yield expression` at the `yield`.
+- **The type of a struct sequence** (`type(sys.version_info)`,
+  `time.struct_time`) is a bare name: it has no `__mro__` or field descriptors,
+  cannot be a `match` class pattern, and its instances do not pickle as it.
+- **`math.gcd`, `lcm`, `comb`, `perm`, `factorial` and `isqrt`** give `math` as
+  their `__module__`, where 3.15 has `math.integer`.
 - **Annotation gaps.** A native `__annotate__` function has no `__builtins__`,
   so `annotationlib.get_annotations(f, format=FORWARDREF)` raises
-  `AttributeError`; `c.d: int` in a class or module does not evaluate `c`; a format spec's `{{` is read as an escaped brace
-  where CPython reads a nested field (`f"{x:a{{b}}}"`). A compiler error from
-  `compile()` over a file carries `text=None` where CPython reads the line.
+  `AttributeError`. A compiler error from `compile()` over a file carries
+  `text=None` where CPython reads the line.
 - **`inspect.getattr_static(obj, name)` on a pythonrs instance** raises
   `AttributeError` for a class attribute (`p`, a property; `m`, a method):
   the instance crosses as a proxy whose CPython type is one shared
@@ -3750,14 +3724,6 @@ entry. These remain open:
   Line events need a hook per new source line, and lines are op metadata in
   the fusevm chunk, not ops; a faithful tracer needs a traced variant of each
   chunk carrying a line-event op, swapped in while a trace function is set.
-- **A traceback shows one line of a multi-line instruction.** `c = (a\n /
-  b)` and a call whose arguments span lines show the first line with its
-  carets; CPython 3.13+ shows every line of the span (`...<N lines>...` for
-  the long ones) with carets on each. Caret spans record only their first
-  line.
-- **`lambda: x := 1`** is `invalid syntax` at the `:=`; CPython's
-  `invalid_named_expression` reports `cannot use assignment expressions with
-  lambda` over `lambda: x`.
 - **A C-level warning raised straight from pythonrs code** (`datetime.
   datetime.utcnow()`) reads `sys:1`: `PyErr_WarnEx` walks CPython frames only.
 - **`contextvars` in the native build** keeps one value per variable: there
@@ -3781,5 +3747,4 @@ iteration, descriptor-aware `object.__setattr__`, metaclass `__getattr__`,
 non-finite, `re.fullmatch` backtracking and `re.escape`, ordering of sequences
 of user objects, `list.sort` mutation detection, classes that reuse a name
 (registry key `name#n`), `locals()` in comprehensions, `heapq` over instances,
-and the native `traceback` entry points. Still open: `range` slicing with a
-step beyond `i64`, and set order after removal (above).
+and the native `traceback` entry points.

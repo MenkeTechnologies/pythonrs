@@ -120,3 +120,37 @@ fn generator_delegation() {
 fn bridged_values_in_native_operations() {
     check("bridged_values");
 }
+
+/// Iteration order after removals, pops and in-place operators.
+#[cfg(feature = "stdlib-ffi")]
+#[test]
+fn set_iteration_order() {
+    check("sets");
+}
+
+#[test]
+fn regular_expressions() {
+    check("regex");
+}
+
+#[test]
+fn ranges_past_machine_integers() {
+    check("ranges");
+}
+
+/// The lines and carets of a traceback, operation by operation.
+#[test]
+fn traceback_positions() {
+    check("positions");
+}
+
+#[test]
+fn invalid_bindings() {
+    check("bindings");
+}
+
+#[cfg(feature = "stdlib-ffi")]
+#[test]
+fn math_and_time_functions() {
+    check("math_time");
+}

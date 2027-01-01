@@ -1,0 +1,122 @@
+#== range_big_bounds
+print(range(0,10**30,10**29)); print(list(range(0,10**30,3*10**29)))
+r=range(10**20)
+print(r[::10**19], r[5:10**19], r[::-10**19], len(range(0,10**30,10**29)))
+print(range(10)[::2**70], range(10)[::-2**70], list(range(10)[::2**64]))
+print((10**19 in r), r.index(10**19), r.count(3), r[-1])
+print(range(0,10,2**65)[0], list(reversed(range(0,2**66,2**65))))
+print(range(2**64)==range(2**64), hash(range(2**64))==hash(range(2**64)))
+print([1,2,3][::2**70], 'abc'[::-2**70], (1,2)[::2**64])
+for i in range(0,2**66,2**65): print(i)
+it=iter(range(0,2**66,2**65)); next(it); print(it.__length_hint__() if hasattr(it,'__length_hint__') else None)
+try: len(r)
+except OverflowError as e: print(e)
+#-- expected
+range(0, 1000000000000000000000000000000, 100000000000000000000000000000)
+[0, 300000000000000000000000000000, 600000000000000000000000000000, 900000000000000000000000000000]
+range(0, 100000000000000000000, 10000000000000000000) range(5, 10000000000000000000) range(99999999999999999999, -1, -10000000000000000000) 10
+range(0, 10, 1180591620717411303424) range(9, -1, -1180591620717411303424) [0]
+True 10000000000000000000 1 99999999999999999999
+0 [36893488147419103232, 0]
+True True
+[1] c (1,)
+0
+36893488147419103232
+1
+Python int too large to convert to C ssize_t
+--err--
+rc=0
+#== range_methods
+from fractions import Fraction; from decimal import Decimal
+big=range(10**20); r=range(1,10,2); w=range(-2**63, 2**63-1, 2**62)
+class E:
+    def __init__(s,v): s.v=v
+    def __eq__(s,o): return s.v==o
+    __hash__=None
+class I(int): pass
+class J(int):
+    def __eq__(s,o): return o==3
+    __hash__=int.__hash__
+xs=[3,3.0,True,2,2.5,Fraction(3),Decimal(3),E(5),I(5),J(100),3+0j,'a',None,10**19,float('nan'),-1,2**62]
+for name,q in [('r',r),('w',w)]:
+    for x in xs:
+        try: i=q.index(x)
+        except Exception as e: i=(type(e).__name__, str(e))
+        print(name, type(x).__name__, x in q, q.count(x), i)
+print(10**19 in big, big.index(10**19), big.count(10**19), big.count(-1), 10**21 in big, True in big)
+big2=range(10**20, 0, -10**19); print([v in big2 for v in (10**20,0,10**19,5)], big2.index(10**19), list(reversed(big2))[:2])
+for c in ['r.index()','r.index(1,2)','r.count()','r.count(1,2)','r.foo','r.index(x=1)','big.index(-5)','r.start','big.stop','r.step','range(1,2,0)',"range('a')",'range(1.5)','range()','range(1,2,3,4)','r<r','r[1:2].index(3)','r["a"]','r[9]','big[10**21]','hash(big)==hash(range(10**20))','range(0)==range(3,3)','range(0,3,2)==range(0,4,2)','bool(big)','r.__len__()','r.__reduce__()','r.__contains__(3)','r.__getitem__(slice(0,2))','3 not in r','max(big2)','repr(big2)','range(stop=3)', 'r.start.__class__']:
+    try: print(c, eval(c))
+    except Exception as e: print(c, type(e).__name__, e)
+#-- expected
+r int True 1 1
+r float True 1 1
+r bool True 1 0
+r int False 0 ('ValueError', 'range.index(x): x not in range')
+r float False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+r Fraction True 1 1
+r Decimal True 1 1
+r E True 1 2
+r I True 1 2
+r J True 1 1
+r complex True 1 1
+r str False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+r NoneType False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+r int False 0 ('ValueError', 'range.index(x): x not in range')
+r float False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+r int False 0 ('ValueError', 'range.index(x): x not in range')
+r int False 0 ('ValueError', 'range.index(x): x not in range')
+w int False 0 ('ValueError', 'range.index(x): x not in range')
+w float False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w bool False 0 ('ValueError', 'range.index(x): x not in range')
+w int False 0 ('ValueError', 'range.index(x): x not in range')
+w float False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w Fraction False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w Decimal False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w E False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w I False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w J False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w complex False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w str False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w NoneType False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w int False 0 ('ValueError', 'range.index(x): x not in range')
+w float False 0 ('ValueError', 'sequence.index(x): x not in sequence')
+w int False 0 ('ValueError', 'range.index(x): x not in range')
+w int True 1 3
+True 10000000000000000000 1 0 False True
+[True, False, True, False] 9 [10000000000000000000, 20000000000000000000]
+r.index() TypeError range.index() takes exactly one argument (0 given)
+r.index(1,2) TypeError range.index() takes exactly one argument (2 given)
+r.count() TypeError range.count() takes exactly one argument (0 given)
+r.count(1,2) TypeError range.count() takes exactly one argument (2 given)
+r.foo AttributeError 'range' object has no attribute 'foo'
+r.index(x=1) TypeError range.index() takes no keyword arguments
+big.index(-5) ValueError range.index(x): x not in range
+r.start 1
+big.stop 100000000000000000000
+r.step 2
+range(1,2,0) ValueError range() arg 3 must not be zero
+range('a') TypeError 'str' object cannot be interpreted as an integer
+range(1.5) TypeError 'float' object cannot be interpreted as an integer
+range() TypeError range expected at least 1 argument, got 0
+range(1,2,3,4) TypeError range expected at most 3 arguments, got 4
+r<r TypeError '<' not supported between instances of 'range' and 'range'
+r[1:2].index(3) 0
+r["a"] TypeError range indices must be integers or slices, not str
+r[9] IndexError range object index out of range
+big[10**21] IndexError range object index out of range
+hash(big)==hash(range(10**20)) True
+range(0)==range(3,3) True
+range(0,3,2)==range(0,4,2) True
+bool(big) True
+r.__len__() 5
+r.__reduce__() (<class 'range'>, (1, 10, 2))
+r.__contains__(3) True
+r.__getitem__(slice(0,2)) range(1, 5, 2)
+3 not in r False
+max(big2) 100000000000000000000
+repr(big2) range(100000000000000000000, 0, -10000000000000000000)
+range(stop=3) TypeError range() takes no keyword arguments
+r.start.__class__ <class 'int'>
+--err--
+rc=0

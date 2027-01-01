@@ -251,6 +251,40 @@ fn is_exception_class_value(h: &PyHost, v: &Value) -> bool {
     }
 }
 
+/// `_PyEval_CheckExceptTypeValid`: an `except` clause names an exception class
+/// or a tuple of them, and an `except*` clause (`_PyEval_CheckExceptStarTypeValid`)
+/// no exception group.
+pub fn check_catchable(h: &PyHost, typ: &Value, star: bool) -> Result<(), String> {
+    let catchable = |t: &Value| {
+        #[cfg(feature = "stdlib-ffi")]
+        if let Some(id) = h.foreign_id(t) {
+            return crate::ffi::is_exception_class(id);
+        }
+        is_exception_class_value(h, t)
+    };
+    let types = match h.get(typ) {
+        Some(PyObj::Tuple(types)) => types.as_slice(),
+        _ => std::slice::from_ref(typ),
+    };
+    if !types.iter().all(catchable) {
+        return Err(
+            "TypeError: catching classes that do not inherit from BaseException is not allowed"
+                .into(),
+        );
+    }
+    let is_group_class = |t: &Value| match h.get(t) {
+        Some(PyObj::Builtin(n) | PyObj::Class(n)) => class_is_group(h, n),
+        _ => false,
+    };
+    if star && types.iter().any(is_group_class) {
+        return Err(
+            "TypeError: catching ExceptionGroup with except* is not allowed. Use except instead."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn is_callable(h: &PyHost, v: &Value) -> bool {
     match h.get(v) {
         Some(PyObj::Func(_))
