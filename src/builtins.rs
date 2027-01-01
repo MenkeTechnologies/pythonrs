@@ -2146,6 +2146,12 @@ fn is_int_value(r: &Value) -> bool {
 /// method raised or returned a non-int. Used by `bin`/`hex`/`oct` and sequence
 /// indexing, where any object may stand in for an integer.
 pub(crate) fn index_dunder(v: &Value) -> Result<Option<Value>, String> {
+    // An object CPython made answers through its own slot: an `IntEnum` member
+    // is an `int` there.
+    #[cfg(feature = "stdlib-ffi")]
+    if let Some(id) = with_host(|h| h.foreign_id(v)) {
+        return crate::ffi::index_of(id);
+    }
     let has = with_host(
         |h| matches!(h.get(v), Some(PyObj::Instance(i)) if instance_has(h, i, "__index__")),
     );
@@ -4124,13 +4130,17 @@ fn percent_coerce_numeric(fmt: &[char], args: &Value) -> Result<Value, String> {
         _ => (Shape::Single, vec![args.clone()]),
     });
     let convs = percent_convs(fmt);
-    let is_instance = |v: &Value| with_host(|h| matches!(h.get(v), Some(PyObj::Instance(_))));
     let coerce = |v: &Value, conv: char| -> Result<Option<Value>, String> {
-        if !is_instance(v) {
+        let foreign = with_host(|h| h.foreign_id(v));
+        if foreign.is_none() && !with_host(|h| matches!(h.get(v), Some(PyObj::Instance(_)))) {
             return Ok(None);
         }
-        let has = |name: &str| {
-            with_host(|h| matches!(h.get(v), Some(PyObj::Instance(i)) if instance_has(h, i, name)))
+        let has = |name: &str| match foreign {
+            #[cfg(feature = "stdlib-ffi")]
+            Some(id) => crate::ffi::type_defines(id, name),
+            _ => with_host(
+                |h| matches!(h.get(v), Some(PyObj::Instance(i)) if instance_has(h, i, name)),
+            ),
         };
         match conv {
             'd' | 'i' | 'u' if has("__int__") || has("__index__") => {
@@ -4152,7 +4162,10 @@ fn percent_coerce_numeric(fmt: &[char], args: &Value) -> Result<Value, String> {
             let mut changed = false;
             let mut out = DictMap::default();
             for (k, (kv, vv)) in pairs {
-                let key = with_host(|h| h.as_str(&kv));
+                let key = with_host(|h| match h.get(&kv) {
+                    Some(PyObj::Bytes(b)) => Some(b.iter().map(|&b| b as char).collect()),
+                    _ => h.as_str(&kv),
+                });
                 let conv = convs
                     .iter()
                     .find(|(ck, _)| ck.is_some() && *ck == key)
@@ -4194,14 +4207,62 @@ fn percent_coerce_numeric(fmt: &[char], args: &Value) -> Result<Value, String> {
     }
 }
 
+/// The right operand of `%` as the host formatter reads it. A mapping other than
+/// a plain `dict` (a user class with `__getitem__`, a `dict` subclass with
+/// `__missing__`, `ChainMap`, `os.environ`) is subscripted for each key the
+/// template names, in order, since the formatter cannot call back into it. A
+/// tuple CPython made (a `typing.NamedTuple`) becomes a plain one.
+fn percent_args(fmt: &[char], args: &Value, bytes: bool) -> Result<Value, String> {
+    let keys: Vec<String> = percent_convs(fmt)
+        .into_iter()
+        .filter_map(|(k, _)| k)
+        .collect();
+    if keys.is_empty() {
+        #[cfg(feature = "stdlib-ffi")]
+        if let Some(t) = with_host(|h| h.foreign_id(args)).and_then(crate::ffi::tuple_value) {
+            return Ok(t);
+        }
+        let payload = with_host(|h| {
+            h.base_payload_any(args)
+                .filter(|p| matches!(h.get(p), Some(PyObj::Tuple(_))))
+        });
+        return Ok(payload.unwrap_or_else(|| args.clone()));
+    }
+    let plain_dict = |h: &host::PyHost| match args {
+        Value::Obj(i) => {
+            matches!(h.get(args), Some(PyObj::Dict(_))) && !h.dict_meta.contains_key(i)
+        }
+        _ => false,
+    };
+    if with_host(|h| !h.pct_is_mapping(args, bytes) || plain_dict(h)) {
+        return Ok(args.clone());
+    }
+    let mut found = DictMap::default();
+    for k in keys {
+        let key = with_host(|h| {
+            if bytes {
+                h.alloc(PyObj::Bytes(k.chars().map(|c| c as u8).collect()))
+            } else {
+                h.new_str(k)
+            }
+        });
+        let value = getitem_value(args.clone(), key.clone())?;
+        found.insert(with_host(|h| h.to_key(&key))?, (key, value));
+    }
+    Ok(with_host(|h| h.new_dict(found)))
+}
+
 /// `str % args` with instance-aware `%s`/`%r`/`%a`. Builds a dispatch table of
 /// pre-resolved `(str, repr, ascii)` for every user instance / instance-bearing
 /// container among the top-level format args (computed here, outside any host
 /// borrow, so `__str__`/`__repr__` can fire), then hands it to the host formatter.
 fn str_percent_format(fmt_val: &Value, args: &Value) -> Result<Value, String> {
+    let fmt = with_host(|h| h.as_str(fmt_val)).unwrap_or_default();
+    let chars: Vec<char> = fmt.chars().collect();
+    let args = &percent_args(&chars, args, false)?;
     // The top-level format arguments: tuple elements, mapping values, or the
     // bare single arg.
-    let keyed = with_host(|h| matches!(h.get(fmt_val), Some(PyObj::Str(f)) if f.contains("%(")));
+    let keyed = fmt.contains("%(");
     let items: Vec<Value> = with_host(|h| match h.get(args) {
         Some(PyObj::Tuple(t)) => t.clone(),
         // Without `%(key)` conversions the mapping is itself the one argument.
@@ -4238,11 +4299,6 @@ fn str_percent_format(fmt_val: &Value, args: &Value) -> Result<Value, String> {
         let a = host::ascii_of(&r);
         premap.insert(*id, (s, r, a));
     }
-    let fmt = with_host(|h| match h.get(fmt_val) {
-        Some(PyObj::Str(s)) => s.clone(),
-        _ => String::new(),
-    });
-    let chars: Vec<char> = fmt.chars().collect();
     let args = percent_coerce_numeric(&chars, args)?;
     with_host(|h| h.str_format_percent(&fmt, &args, &premap))
 }
@@ -4252,6 +4308,12 @@ fn str_percent_format(fmt_val: &Value, args: &Value) -> Result<Value, String> {
 /// inside the borrow and cannot call back into `__bytes__`), keyed by heap id,
 /// then hand the pre-resolved table to the host formatter.
 fn bytes_percent_format(fmt_val: &Value, args: &Value, is_ba: bool) -> Result<Value, String> {
+    let fmt = with_host(|h| match h.get(fmt_val) {
+        Some(PyObj::Bytes(b)) | Some(PyObj::Bytearray(b)) => b.clone(),
+        _ => vec![],
+    });
+    let chars: Vec<char> = fmt.iter().map(|&b| b as char).collect();
+    let args = &percent_args(&chars, args, true)?;
     let items: Vec<Value> = with_host(|h| match h.get(args) {
         Some(PyObj::Tuple(t)) => t.clone(),
         Some(PyObj::Dict(d)) => d.values().map(|(_, v)| v.clone()).collect(),
@@ -4282,11 +4344,6 @@ fn bytes_percent_format(fmt_val: &Value, args: &Value, is_ba: bool) -> Result<Va
             None => return Err(host::bad_dunder_return(it, "__bytes__", "a bytes", &res)),
         }
     }
-    let fmt = with_host(|h| match h.get(fmt_val) {
-        Some(PyObj::Bytes(b)) | Some(PyObj::Bytearray(b)) => b.clone(),
-        _ => vec![],
-    });
-    let chars: Vec<char> = fmt.iter().map(|&b| b as char).collect();
     let args = percent_coerce_numeric(&chars, args)?;
     with_host(|h| h.bytes_format_percent(&fmt, &args, is_ba, &premap))
 }
@@ -7096,7 +7153,10 @@ pub fn call_builtin_function(
         return call_traceback(f, args, kwargs);
     }
     // copy.copy / copy.deepcopy (native — see call_copy).
-    if let Some(f) = name.strip_prefix("copy.") {
+    if name == "copy.replace" {
+        return copy_replace(&arg0(&args)?, kwargs);
+    }
+    if let Some(f) = name.strip_prefix("copy.").filter(|f| *f != "Error") {
         return call_copy(f, &args);
     }
     // functools.total_ordering (native — keeps the decorated class a native
@@ -9746,7 +9806,7 @@ fn ternary_pow(a: &Value, b: &Value, m: &Value) -> Result<Value, String> {
                 Some(PyObj::BigInt(_)) => Some(Slot::Int),
                 Some(PyObj::Complex(..)) => Some(Slot::Complex),
                 Some(PyObj::Instance(_)) => Some(Slot::User),
-                _ => None,
+                _ => h.big_val(v).map(|_| Slot::Int),
             },
         })
     };
@@ -9776,6 +9836,14 @@ fn ternary_pow(a: &Value, b: &Value, m: &Value) -> Result<Value, String> {
             },
         }
         offered.push(slot);
+    }
+    // A number CPython made (`Decimal`, `Fraction`) has its own `nb_power`.
+    #[cfg(feature = "stdlib-ffi")]
+    if [a, b, m]
+        .iter()
+        .any(|v| with_host(|h| h.foreign_id(v)).is_some())
+    {
+        return crate::ffi::ternary_pow(a, b, m);
     }
     Err(with_host(|h| {
         host::type_error(&format!(
@@ -11783,7 +11851,9 @@ fn call_itertools(
                 .get(1)
                 .cloned()
                 .or_else(|| kw("times"))
-                .and_then(|v| as_i(&v))
+                // A negative count repeats no times; `-1` is "for ever" here.
+                .map(|v| Ok::<_, String>(ssize_arg(&indexed(&v)?)?.max(0)))
+                .transpose()?
                 .unwrap_or(-1);
             Ok(mk(
                 ItKind::Repeat,
@@ -13074,6 +13144,19 @@ pub fn call_copy(name: &str, args: &[Value]) -> Result<Value, String> {
     }
 }
 
+/// `copy.replace(obj, /, **changes)`: the class's `__replace__`.
+fn copy_replace(obj: &Value, changes: Vec<(String, Value)>) -> Result<Value, String> {
+    let class = call_builtin_function("type", vec![obj.clone()], vec![])?;
+    match get_attr_desc(&class, "__replace__") {
+        Ok(f) => host::invoke(&f, vec![obj.clone()], changes),
+        Err(e) if is_attr_err(&e) => Err(host::type_error(&format!(
+            "replace() does not support {} objects",
+            with_host(|h| h.type_name(obj))
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
 /// The memo entry for the object with heap id `id`.
 fn memo_get(memo: &Value, id: u32) -> Option<Value> {
     with_host(|h| {
@@ -14277,7 +14360,7 @@ fn call_re(f: &str, args: Vec<Value>, kwargs: Vec<(String, Value)>) -> Result<Va
         "purge" => Ok(Value::Undef),
         "compile" => re_compile(&arg0(&args)?, flag_arg(&args, 1)),
         // `re.match/search/fullmatch(pattern, string, flags=0)` — compile then run.
-        "match" | "search" | "fullmatch" => {
+        "prefixmatch" | "match" | "search" | "fullmatch" => {
             let pat = re_compile(&arg0(&args)?, flag_arg(&args, 2))?;
             let text = args.get(1).cloned().unwrap_or(Value::Undef);
             re_pattern_method(&pat, f, &[text], &[])
@@ -14331,7 +14414,7 @@ pub fn re_pattern_method(
     };
     let subject = args.first().cloned().unwrap_or(Value::Undef);
     match method {
-        "match" | "search" | "fullmatch" => {
+        "prefixmatch" | "match" | "search" | "fullmatch" => {
             let text = re_subject(&subject, is_bytes)?;
             // Optional `pos`/`endpos` (`p.match(s, pos)`): match within
             // `text[pos:endpos]` but report absolute positions. tomli scans a TOML
@@ -16335,6 +16418,7 @@ const EXC_PARENTS: &[(&str, &str)] = &[
     ("binascii.Error", "ValueError"),
     ("binascii.Incomplete", "Exception"),
     ("re.PatternError", "Exception"),
+    ("copy.Error", "Exception"),
     ("UnicodeError", "ValueError"),
     ("TypeError", "Exception"),
     ("NameError", "Exception"),

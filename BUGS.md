@@ -1155,6 +1155,61 @@ written.
   non-generic alias raises `Only generic type aliases are subscriptable`),
   hashing and `not callable` follow CPython, in module, class and function
   bodies alike. A `TypeVar` now also joins a `|` union.
+- **PEP 695/696 type parameters on `def`, `class` and `type`.** `def f[T]()`
+  and `class C[T: int = bool]` were a `SyntaxError`; a parameter's bound,
+  constraints and default on a `type` alias were parsed and dropped. Each is
+  now a lazily evaluated scope of its own, private names mangled, with the
+  symbol table's errors (`duplicate type parameter 'T'`, `yield expression
+  cannot be used within a TypeVar bound`, a non-default after a default, …).
+  Under the bridge the parameters and aliases are CPython's own `typing`
+  objects and `class C[T]` is built over its `Generic`, as `class C(Generic[T])`
+  already was; method calls on such a class are slower than on a plain one for
+  the same reason. The native build uses its own subset: `typing.Generic` there
+  has no `__parameters__`/`__orig_bases__`, and a `TypeVarTuple` does not unpack.
+- **A `def`/`class` statement evaluates in CPython's order.** Decorators are
+  evaluated top-down before the defaults, annotations or bases (they ran last),
+  and one that raises when applied is marked at its own line; `class C(*b, **kw)`
+  passes the mapping to the metaclass; `__qualname__` is readable and
+  assignable in a class body; a `global`-declared `def`/`class` has a top-level
+  `__qualname__`; `locals()` includes free variables.
+- **`object()` refuses arguments it does not take.** `class M: pass; M(1)` was
+  accepted silently. `object.__new__` and `object.__init__` now apply
+  `excess_args` (`M() takes no arguments`), an `__init__` that is a descriptor
+  (`partialmethod`, a builtin) runs, and a builtin function stored on a class is
+  not bound to the instance.
+- **Every base needs to be a type.** `class C(5)` was accepted; the base's type
+  is now called as the metaclass, as `type.__new__`'s caller does. A class
+  mixing a native class with an ABC, an `Enum` or any other CPython base no
+  longer reports a metaclass conflict, and `super()` in one cooperates with the
+  CPython side of its MRO.
+- **Exception subclasses initialize their builtin base's members.**
+  `class E(SystemExit)` had `code` `None`, and likewise `StopIteration.value`,
+  the `SyntaxError`, `OSError` and `UnicodeError` fields, and `name=`/`path=`/
+  `obj=` passed to `super().__init__`. `raise E` with a class now runs its
+  `__init__`, keywords a builtin exception does not take are refused, and
+  subclasses of `ExceptionGroup` validate, split and `derive` as CPython's.
+- **`yield from` and `await` delegate to user iterators.** `send`, `throw` and
+  `close` reach a class that defines them and the value of its `StopIteration`
+  is the expression's; they were lost. `gen.close()` returns the value the
+  generator returned.
+- **`from M import *` of `math`, `collections`, `functools`, `contextlib`,
+  `copy`, `errno` and `re` binds every public name.** Only the natively
+  implemented part was bound, so `from functools import *` had no `reduce`.
+  `copy.replace`, `copy.Error`, `re.prefixmatch` and the rest of the platform's
+  `errno` names came with it.
+- **A value CPython made is an `int`, `str` or `tuple` to native code when its
+  class is one.** `[10, 20][IntEnum_member]`, `{'x': 1}[StrEnum_member]`,
+  `range`, `*`, slices and three-argument `pow` refused it; `str.find`'s start
+  ignored it. `'%.2f' % Decimal(…)`, `'%d' % Fraction(…)` and `'%s %s' %
+  named_tuple` raised.
+- **`%(key)s` subscripts its mapping.** A class with `__getitem__`, a
+  `defaultdict`, a `dict` subclass with `__missing__`, `ChainMap` and
+  `os.environ` raised `KeyError` or `TypeError`.
+- **`itertools.repeat(x, n)` with a negative `n`** repeated for ever instead of
+  not at all, as did a count that is not an integer (a `TypeError`).
+- **Exceptions raised in a native callback keep their class** when a CPython
+  caller compares, prints or subscripts the object: `functools.reduce(max, …)`
+  over unorderable values was a `RuntimeError`.
 - **`for`/`with`/comprehension targets, `*` after `**`, undecodable literals
   and late positional class sub-patterns are positioned `SyntaxError`s.** An
   invalid `for` or comprehension target was the compiler's unpositioned
@@ -3635,30 +3690,25 @@ key (unhashable type: 'X')`), matching CPython at all 17 spellings. Round 4
 added the `__index__` coercion boundaries and the `__slots__` `"__dict__"`
 entry. These remain open:
 
-- **PEP 695 `type` aliases: what the native `TypeAliasType` still lacks.**
-  The statement builds a lazy `typing.TypeAliasType` (see "Implemented"),
-  whose value is an annotation scope (inside a class body it reads the class
-  namespace). A type parameter's bound, constraints and
-  default (`type B[T: int] = …`) are parsed and discarded (`__bound__` is
-  `None`); `__parameters__` lists a `TypeVarTuple` bare where CPython shows
-  `typing.Unpack[Ts]`; `evaluate_value` is absent; and under the bridge
-  `type(A)` is pythonrs's own type object, not CPython's
-  `typing.TypeAliasType` (`isinstance` does agree).
-
+- **PEP 695 `type` aliases: what the native `TypeAliasType` still lacks**
+  (`--no-default-features` only; the bridge build uses CPython's). `__parameters__`
+  lists a `TypeVarTuple` bare where CPython shows `typing.Unpack[Ts]`, and
+  `evaluate_value` is absent.
+- **A failing `__set_name__`/`__init_subclass__` lacks CPython's hint.** 3.15
+  adds `Note: this exception may have been caused by 'B.__init_subclass__' …
+  not calling 'super().__init_subclass__()'` to a keyword refused there.
+- **`RuntimeError: generator raised StopIteration` shows a bare
+  `StopIteration()` as its cause** when a subclass instance was raised.
+- **`locals()` omits `__class__`** in a method that uses `super()`.
 - **Compile-time errors CPython raises that pythonrs accepts, or words
-  differently.** Measured against 3.14.8, each compiles here: `type X = (yield)`
-  (`yield expression cannot be used within a type alias`), `def f[T, T](): pass`
-  (`duplicate type parameter 'T'`), and binding `__debug__` by
-  assignment, parameter, `del`, keyword argument or `import … as` (`cannot
+  differently.** Measured against 3.15.3, each compiles here: binding
+  `__debug__` by assignment, parameter, `del`, keyword argument or `import … as` (`cannot
   assign to __debug__`). `x = (yield) = 1` reads `assignment to yield
   expression not possible` at the parentheses where CPython reads `cannot
   assign to yield expression` at the `yield`.
-- **Annotation gaps left by PEP 563 work.** `x[*a]` and `*args: *Ts` (PEP
-  646) do not parse; a `:=`, `await`, `yield` or async comprehension inside an
-  annotation compiles where CPython raises `… cannot be used within an
-  annotation`; without the future import a module has no `__annotations__` /
-  `__annotate__` and a class no `__annotate__`; `c.d: int` in a class or module
-  does not evaluate `c`; a format spec's `{{` is read as an escaped brace
+- **Annotation gaps.** A native `__annotate__` function has no `__builtins__`,
+  so `annotationlib.get_annotations(f, format=FORWARDREF)` raises
+  `AttributeError`; `c.d: int` in a class or module does not evaluate `c`; a format spec's `{{` is read as an escaped brace
   where CPython reads a nested field (`f"{x:a{{b}}}"`). A compiler error from
   `compile()` over a file carries `text=None` where CPython reads the line.
 - **`inspect.getattr_static(obj, name)` on a pythonrs instance** raises

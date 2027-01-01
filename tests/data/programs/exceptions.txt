@@ -418,3 +418,19 @@ e=Exception.__new__(KeyError, 5); print(repr(e))
 KeyError(5)
 --err--
 rc=0
+#== m6_maxerr
+class A: pass
+try: max(3,A())
+except TypeError as e: print(e)
+try: max(3,A(),9)
+except TypeError as e: print(e)
+import functools
+p=functools.partial(max,3)
+try: p(A(),9)
+except TypeError as e: print(e)
+#-- expected
+'>' not supported between instances of 'A' and 'int'
+'>' not supported between instances of 'A' and 'int'
+'>' not supported between instances of 'A' and 'int'
+--err--
+rc=0

@@ -1436,9 +1436,16 @@ pub fn foreign_eq_prim(fid: u32, prim: Prim) -> bool {
 /// Returns `None` for anything with no exact native equivalent — a `datetime`,
 /// a plain `Enum` member (which compares equal to nothing), `Fraction(1, 3)`.
 #[cfg(feature = "stdlib-ffi")]
-pub fn foreign_numeric_key(fid: u32) -> Option<Value> {
+pub fn foreign_native_key(fid: u32) -> Option<Value> {
     Python::attach(|py| {
         let obj = fetch(py, fid).ok()?;
+        if let Some(plain) = plain_value(&obj) {
+            let same = obj.eq(&plain).unwrap_or(false)
+                && matches!((obj.hash(), plain.hash()), (Ok(a), Ok(b)) if a == b);
+            return same
+                .then(|| with_host(|h| py_to_value(h, py, &plain)).ok())
+                .flatten();
+        }
         let builtins = py.import("builtins").ok()?;
         // `bool`/`int`/`Decimal(1)`/`IntEnum.RED` → the equal integer.
         if let Ok(as_int) = builtins.getattr("int").ok()?.call1((&obj,)) {
@@ -1453,6 +1460,73 @@ pub fn foreign_numeric_key(fid: u32) -> Option<Value> {
             }
         }
         None
+    })
+}
+
+/// The exact `str`/`bytes`/`tuple` holding the contents of an instance of a
+/// subclass of one, `None` for any other object.
+fn plain_value<'py>(obj: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+    use pyo3::types::{PyBytes, PyString, PyTuple};
+    let py = obj.py();
+    if let Ok(s) = obj.cast::<PyString>() {
+        // `str.__str__` copies a subclass instance into an exact `str`.
+        return py.get_type::<PyString>().call_method1("__str__", (s,)).ok();
+    }
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Some(PyBytes::new(py, b.as_bytes()).into_any());
+    }
+    let t = obj.cast::<PyTuple>().ok()?;
+    Some(PyTuple::new(py, t.iter()).ok()?.into_any())
+}
+
+/// The plain `tuple` of `Foreign` object `id` when it is one (a
+/// `typing.NamedTuple` instance).
+pub fn tuple_value(id: u32) -> Option<Value> {
+    Python::attach(|py| {
+        let o = fetch(py, id).ok()?;
+        o.cast::<pyo3::types::PyTuple>().ok()?;
+        let plain = plain_value(&o)?;
+        with_host(|h| py_to_value(h, py, &plain)).ok()
+    })
+}
+
+/// `PyMapping_Check` of `Foreign` object `id`, less `str` and `tuple`: what `%`
+/// formatting takes as its mapping.
+pub fn is_format_mapping(id: u32) -> bool {
+    Python::attach(|py| {
+        fetch(py, id).is_ok_and(|o| {
+            // SAFETY: a live object, with the GIL held.
+            let mapping = unsafe { pyo3::ffi::PyMapping_Check(o.as_ptr()) } != 0;
+            mapping
+                && !o.is_instance_of::<pyo3::types::PyString>()
+                && !o.is_instance_of::<pyo3::types::PyTuple>()
+        })
+    })
+}
+
+/// CPython's `%T` for the type of `Foreign` object `id`: `decimal.Decimal`.
+pub fn fq_type_name(id: u32) -> String {
+    Python::attach(|py| {
+        fetch(py, id)
+            .and_then(|o| {
+                o.get_type()
+                    .fully_qualified_name()
+                    .map(|n| n.to_string())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|_| "object".into())
+    })
+}
+
+/// The text of `Foreign` object `id` when it is a `str` (a `StrEnum` member).
+pub fn str_value(id: u32) -> Option<String> {
+    Python::attach(|py| {
+        let o = fetch(py, id).ok()?;
+        o.cast::<pyo3::types::PyString>()
+            .ok()?
+            .to_cow()
+            .ok()
+            .map(|s| s.into_owned())
     })
 }
 
@@ -5943,7 +6017,7 @@ impl PyrsInstance {
             pyo3::pyclass::CompareOp::Gt => NumOp::Gt,
             pyo3::pyclass::CompareOp::Ge => NumOp::Ge,
         };
-        let r = crate::builtins::numeric_hook(numop, &self.target, &other_v).map_err(to_pyerr)?;
+        let r = run_for_cpython(|| crate::builtins::numeric_hook(numop, &self.target, &other_v))?;
         with_host(|h| value_to_py(h, py, &r))
             .map(|b| b.unbind())
             .map_err(to_pyerr)
@@ -5956,11 +6030,11 @@ impl PyrsInstance {
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        crate::builtins::py_repr(&self.target).map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        run_for_cpython(|| crate::builtins::py_repr(&self.target))
     }
 
     fn __str__(&self) -> PyResult<String> {
-        crate::builtins::py_str(&self.target).map_err(pyo3::exceptions::PyRuntimeError::new_err)
+        run_for_cpython(|| crate::builtins::py_str(&self.target))
     }
 }
 
@@ -6541,6 +6615,25 @@ pub fn binary_op(host: &mut PyHost, func: &str, a: &Value, b: &Value) -> Result<
     })
 }
 
+/// `pow(a, b, m)` where an operand is a CPython object.
+pub fn ternary_pow(a: &Value, b: &Value, m: &Value) -> Result<Value, String> {
+    Python::attach(|py| {
+        let args = with_host(|h| {
+            Ok::<_, String>((
+                value_to_py(h, py, a)?,
+                value_to_py(h, py, b)?,
+                value_to_py(h, py, m)?,
+            ))
+        })?;
+        let r = py
+            .import("builtins")
+            .and_then(|m| m.getattr("pow"))
+            .and_then(|f| f.call1(args))
+            .map_err(|e| pyerr_to_error(py, &e))?;
+        with_host(|h| py_to_value(h, py, &r))
+    })
+}
+
 /// `float(foreign)` — run CPython's own `float()` on the object so `__float__`
 /// (`Fraction`, `Decimal`, `numpy` scalars, …) and `__index__` are honored. A
 /// `TypeError` (no conversion) surfaces as a pythonrs error string.
@@ -6667,6 +6760,61 @@ pub fn to_int(host: &mut PyHost, id: u32) -> Result<Value, String> {
             .and_then(|f| f.call1((obj,)))
             .map_err(|e| e.to_string())?;
         py_to_value(host, py, &i)
+    })
+}
+
+/// `operator.index` of `Foreign` object `id`, `None` when it is no integer.
+pub fn index_of(id: u32) -> Result<Option<Value>, String> {
+    Python::attach(|py| {
+        let o = fetch(py, id)?;
+        // SAFETY: a live object, with the GIL held.
+        if unsafe { pyo3::ffi::PyIndex_Check(o.as_ptr()) } == 0 {
+            return Ok(None);
+        }
+        // SAFETY: as above; the result is a new reference or NULL with an error set.
+        let n = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(o.as_ptr())) }
+            .map_err(|e| pyerr_to_error(py, &e))?;
+        // `PyNumber_Index` may hand back a subclass; the value is what counts.
+        let plain = n
+            .call_method0("__int__")
+            .map_err(|e| pyerr_to_error(py, &e))?;
+        with_host(|h| py_to_value(h, py, &plain)).map(Some)
+    })
+}
+
+/// The value of `Foreign` object `id` when it is an `int` (an `IntEnum` member).
+pub fn int_value(id: u32) -> Option<num_bigint::BigInt> {
+    Python::attach(|py| {
+        let o = fetch(py, id).ok()?;
+        if !o.is_instance_of::<pyo3::types::PyInt>() {
+            return None;
+        }
+        if let Ok(n) = o.extract::<i64>() {
+            return Some(n.into());
+        }
+        // `int.__format__`, not the subclass's; hexadecimal has no digit limit.
+        let hex = py
+            .get_type::<pyo3::types::PyInt>()
+            .call_method1("__format__", (o, "x"))
+            .ok()?;
+        num_bigint::BigInt::parse_bytes(hex.extract::<String>().ok()?.as_bytes(), 16)
+    })
+}
+
+/// How `Foreign` object `id` reads as a `Py_ssize_t`, when it is an `int`.
+pub fn int_index_fit(id: u32) -> crate::host::IndexFit {
+    use crate::host::IndexFit;
+    Python::attach(|py| {
+        let Ok(o) = fetch(py, id) else {
+            return IndexFit::NotInt;
+        };
+        if !o.is_instance_of::<pyo3::types::PyInt>() {
+            return IndexFit::NotInt;
+        }
+        match o.extract::<i64>() {
+            Ok(n) => IndexFit::Fits(n),
+            Err(_) => IndexFit::TooLarge(o.lt(0).unwrap_or(false)),
+        }
     })
 }
 

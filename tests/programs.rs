@@ -112,3 +112,11 @@ fn exception_objects() {
 fn generator_delegation() {
     check("generators");
 }
+
+/// `IntEnum`, `StrEnum`, `NamedTuple`, `Decimal` and the mappings CPython makes,
+/// used where native code reads a number, a string, a tuple or a mapping.
+#[cfg(feature = "stdlib-ffi")]
+#[test]
+fn bridged_values_in_native_operations() {
+    check("bridged_values");
+}

@@ -101,3 +101,92 @@ generator already executing
 7
 --err--
 rc=0
+#== m6_ctx
+from contextlib import *
+import io
+@contextmanager
+def cm(n):
+    print('in',n)
+    try: yield n*2
+    except KeyError as e: print('sup',e)
+    finally: print('out',n)
+with cm(1) as a, cm(2) as b: print(a,b); raise KeyError('z')
+with (cm(3) as a, cm(4) as b): print(a,b)
+class X:
+    def __enter__(s): print('E'); return s
+    def __exit__(s,t,v,tb): print('X',t and t.__name__,v); return t is ValueError
+with X(): raise ValueError('q')
+try:
+    with X(): raise TypeError('w')
+except TypeError as e: print('te',e)
+class N: pass
+try:
+    with N(): pass
+except TypeError as e: print(e)
+with suppress(ZeroDivisionError): 1/0
+f=io.StringIO()
+with redirect_stdout(f): print('x')
+print(repr(f.getvalue()))
+with ExitStack() as st:
+    st.callback(print,'cb'); st.enter_context(cm(5)); st.push(lambda *a: print('p',a[0]))
+@cm(6)
+def dec(): print('body')
+dec(); dec()
+with closing(io.StringIO('a')) as c: print(c.read())
+with nullcontext(3) as n: print(n)
+def rf():
+    for i in range(3):
+        with cm(i):
+            if i==1: return i
+print(rf())
+@contextmanager
+def bad(): 
+    if 0: yield
+try:
+    with bad(): pass
+except RuntimeError as e: print(e)
+@contextmanager
+def bad2(): yield; yield
+try:
+    with bad2(): pass
+except RuntimeError as e: print(e)
+#-- expected
+in 1
+in 2
+2 4
+sup 'z'
+out 2
+out 1
+in 3
+in 4
+6 8
+out 4
+out 3
+E
+X ValueError q
+E
+X TypeError w
+te w
+'N' object does not support the context manager protocol (missed __exit__ method)
+'x\n'
+in 5
+p None
+out 5
+cb
+in 6
+body
+out 6
+in 6
+body
+out 6
+a
+3
+in 0
+out 0
+in 1
+out 1
+1
+generator didn't yield
+generator didn't stop
+--err--
+rc=0

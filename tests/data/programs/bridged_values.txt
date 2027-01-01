@@ -1,0 +1,504 @@
+#== m6_en
+from enum import *
+class C(Enum):
+    R=1; G=auto(); B=auto()
+    @property
+    def lo(self): return self.name.lower()
+    @classmethod
+    def first(cls): return next(iter(cls))
+print(list(C), C.R, repr(C.G), C('1') if 0 else C(1), C['B'], C.B.lo, C.first(), C.R in C, 1 in C, len(C), C.__members__)
+try: C(9)
+except ValueError as e: print(e)
+try: C['x']
+except KeyError as e: print(e)
+try: C.R=3
+except AttributeError as e: print(e)
+class F(Flag): A=1; B=2; C=4; AB=3
+print(F.A|F.C, F.AB, ~F.A, F(7), F.A in F.AB, list(F.AB), bool(F(0)), repr(F(0)), F.A^F.AB)
+class I(IntEnum): X=1; Y=2
+print(I.X+1, I.X<I.Y, [10,20,30][I.X], f'{I.X}', f'{I.Y:03d}', I.X==1, str(I.Y), repr(I.Y), int(I.X), max(I))
+class S(StrEnum): A=auto(); Bc=auto()
+print(S.A, S.Bc+'x', S('a'), f'{S.A:>5}')
+@unique
+class U(Enum): a=1
+try:
+    @unique
+    class V(Enum): a=1; b=1
+except ValueError as e: print(e)
+class W(Enum):
+    def __init__(self, m, r): self.m=m; self.r=r
+    E=(1,2); M=(3,4)
+    def s(self): return self.m*self.r
+print(W.E.s(), W.M.value, W((1,2)))
+class X(Enum):
+    _ignore_=['q']; q=1
+    a='x'
+    @classmethod
+    def _missing_(cls,v): return cls.a
+print(X('zz'), X._value2member_map_)
+print(C.R.__class__, type(C), C.R is C.R, C.R!=C.G, {C.R:1}[C.R])
+import pickle,copy; print(pickle.loads(pickle.dumps(C.R)) is C.R, copy.deepcopy(C.R) is C.R)
+match C.G:
+    case C.R: print('r')
+    case C.G: print('g')
+#-- expected
+[<C.R: 1>, <C.G: 2>, <C.B: 3>] C.R <C.G: 2> C.R C.B b C.R True True 3 {'R': <C.R: 1>, 'G': <C.G: 2>, 'B': <C.B: 3>}
+9 is not a valid C
+'x'
+cannot reassign member 'R'
+F.A|C F.AB F.B|C F.A|B|C True [<F.A: 1>, <F.B: 2>] False <F: 0> F.B
+2 True 20 1 002 True 2 <I.Y: 2> 1 2
+a bcx a     a
+duplicate values found in <enum 'V'>: b -> a
+2 (3, 4) W.E
+X.a {'x': <X.a: 'x'>}
+<enum 'C'> <class 'enum.EnumType'> True True 1
+True True
+g
+--err--
+rc=0
+#== m7_intenum
+import enum, struct
+class I(enum.IntEnum): X=1; Y=2; Z=3
+L=[10,20,30,40]
+print(L[I.X], (1,2,3)[I.Y], 'abc'[I.X], b'abc'[I.X], L[I.X:I.Z], range(I.Z), list(range(I.X,I.Z)), 'a'*I.Y, I.Y*'b', [0]*I.Y, chr(I.X), hex(I.Z), bin(I.Z), bytes(I.Y), round(2.345,I.X), divmod(7,I.Y), 7//I.Y, 7%I.Z, 2**I.Z, 1<<I.Z, I.X|8, -I.X, ~I.X, abs(I.Z), I.Y/I.X, float(I.Z), complex(I.Z), I.X&3, I.Z-1, 5-I.Z)
+L[I.X]=5; del L[I.Y]; print(L, L.pop(I.X), L.index(40), L.insert(I.X,7), L)
+print('%d %s %5.1f %x'%(I.X,I.Y,I.Z,I.Z), '{:>4}'.format(I.X), '{:04d}'.format(I.X), f'{I.X!r}', {1:'a'}[I.X], I.X in [1], [1,2].index(I.Y), sum([I.X,I.Y]), sorted([I.Z,I.X]), min(I.Z,1), isinstance(I.X,int), hash(I.X)==hash(1), I.X==True, 3>I.X, 2.5<I.Z)
+print('a,b,c,d'.split(',',I.X), 'x'.ljust(I.Z,'-'), 'abcabc'.find('a',I.X), struct.pack('B',I.X), I.X.bit_length(), I.Z.to_bytes(2,'big'), int.from_bytes(b'\1\2','big')==258, str(I.X), format(I.X,'b'), int('11',I.Y), pow(2,I.Z,5))
+import math, itertools, collections
+print(math.sqrt(I.X), math.factorial(I.Z), list(itertools.islice('abcdef',I.X,I.Z)), collections.deque([1,2,3],I.Y), math.gcd(I.Z,6), list(itertools.repeat(0,I.Y)))
+m=memoryview(b'abc'); print(m[I.X], bytearray(b'abc')[I.X])
+if I(1): print('t')
+x=3; x+=I.X; print(x, type(x)); print([I.X]*I.Y, {I.X:3}, {I.X,1})
+for i in range(I.X, I.Z): print(L[i-I.X])
+#-- expected
+20 3 b 98 [20, 30] range(0, 3) [1, 2] aa bb [0, 0]  0x3 0b11 b'\x00\x00' 2.3 (3, 1) 3 1 8 8 9 -1 -2 3 2.0 3.0 (3+0j) 1 2 2
+[10, 7, 40] 5 1 None [10, 7, 40]
+1 2   3.0 3    1 0001 <I.X: 1> a True 1 3 [<I.X: 1>, <I.Z: 3>] 1 True True True True True
+['a', 'b,c,d'] x-- 3 b'\x01' 1 b'\x00\x03' True 1 1 3 3
+1.0 6 ['b', 'c'] deque([2, 3], maxlen=2) 3 [0, 0]
+98 98
+t
+4 <class 'int'>
+[<I.X: 1>, <I.X: 1>] {<I.X: 1>: 3} {<I.X: 1>}
+10
+7
+--err--
+rc=0
+#== m7_star1
+from contextlib import *
+from functools import *
+from collections import *
+from copy import *
+from math import *
+from re import *
+import copy as cp
+print(reduce(lambda a,b:a+b,[1,2]), namedtuple('P','x y')(1,2), ChainMap({1:2})[1], floor(2.5), pi, compile('a').match('ab'), prefixmatch('a','ab'))
+P=namedtuple('P','x y'); print(replace(P(1,2), y=5))
+try: replace(3)
+except TypeError as e: print(e)
+try: raise Error('x')
+except cp.error as e: print(repr(e), Error, issubclass(Error,Exception))
+from dataclasses import dataclass
+@dataclass
+class D: a:int; b:int=2
+print(replace(D(1),b=7))
+class R:
+    def __replace__(self, **k): return k
+print(replace(R(), q=1))
+#-- expected
+3 P(x=1, y=2) 2 2 3.141592653589793 <re.Match object; span=(0, 1), match='a'> <re.Match object; span=(0, 1), match='a'>
+P(x=1, y=5)
+replace() does not support int objects
+Error('x') <class 'copy.Error'> True
+D(a=1, b=7)
+{'q': 1}
+--err--
+rc=0
+#== m7_repeat
+from itertools import repeat
+class Ix:
+    def __index__(s): return 2
+for n in (-3, 0, True, Ix(), 'x', 1.5, None, 10**30):
+    try: print(list(repeat(7, n)))
+    except Exception as e: print(type(e).__name__, e)
+print(list(repeat(1, times=-1)), repeat('a', -2))
+#-- expected
+[]
+[]
+[7]
+[7, 7]
+TypeError 'str' object cannot be interpreted as an integer
+TypeError 'float' object cannot be interpreted as an integer
+TypeError 'NoneType' object cannot be interpreted as an integer
+OverflowError Python int too large to convert to C ssize_t
+[] repeat('a', 0)
+--err--
+rc=0
+#== m9_intflag
+import enum, re, stat, signal, socket, http, ipaddress, uuid
+class F(enum.IntFlag): A=1; B=2; C=4
+class E(enum.IntEnum): P=3; Q=5
+class S(str, enum.Enum): X='x'
+print(F.A|F.B, type(F.A|F.B), repr(F.A|1), F.A&3, ~F.A, F.A^F.C, F.A+1, type(F.A+1), F(7), 3&F.A, 1|F.B, repr(1|F.B))
+print(E.P*2, type(E.P*2), E.P==3, E.P is E(3), {3:'t'}.get(E.P), [E.P,E.Q], f'{E.P} {E.P:d} {E.P!s} {E.P!r} {E.P:>4}', '%d'%E.P, '%s'%E.P, '%r'%E.P, str(E.P)+'!', E.P.name, E.P.value, E.P.real)
+print(http.HTTPStatus.OK, http.HTTPStatus.OK+1, repr(http.HTTPStatus(404)), http.HTTPStatus.NOT_FOUND.phrase, http.HTTPStatus.OK==200, f'{http.HTTPStatus.OK:d}')
+print(signal.SIGINT, signal.Signals.SIGINT+0, repr(signal.SIGTERM), stat.S_ISDIR(0o40000))
+print(S.X+'y', S.X=='x', {'x':1}[S.X], 'abcx'.index(S.X), 'x' in [S.X], S.X.upper(), f'{S.X}', ''.join([S.X,'q']), 'x'.startswith(S.X), 'axb'.split(S.X), 'axb'.replace(S.X,'-'), len(S.X), S.X[0], isinstance(S.X,str), S.X<'y')
+class T(enum.StrEnum): U='u'; V='v'
+print('a'+T.U, T.U+'a', 'auvb'.split(T.U), ','.join(T), {'u':2}[T.U], {T.U:3}['u'], T.U in {'u'}, int(E.P), float(E.P), bool(F(0)), 'u'*E.P, 'auu'.count(T.U), 'x%sx'%T.U, sorted([T.V,T.U]), T.U.join(['1','2']), T.U==T('u'), hash(T.U)==hash('u'), 'uuu'.strip(T.U), T.U.encode(), open.__name__)
+import json; print(json.dumps({'a':E.P,'b':T.U, T.V:1}), json.dumps([F.A|F.B]))
+import math,itertools
+print(list(itertools.repeat(0,E.P)), list(itertools.combinations(range(4),E.P)), math.comb(E.Q,E.P), max(E.P,4), E.P<E.Q, E.P<4, not E.P, -E.P, E.P/2, E.P//2, E.P%2, 2**E.P, E.P**2, 10-E.P, round(E.P), divmod(10,E.P), 1<<E.P, E.Q>>1)
+x=[0]*6; x[E.P]=1; x[E.P:E.Q]=[7,8]; print(x, x[-E.P], x[::E.P]); b=bytearray(6); b[E.P]=E.Q; print(b)
+#-- expected
+3 <flag 'F'> <F.A: 1> 1 6 5 2 <class 'int'> 7 1 3 <F.A|B: 3>
+6 <class 'int'> True True t [<E.P: 3>, <E.Q: 5>] 3 3 3 <E.P: 3>    3 3 3 <E.P: 3> 3! P 3 3
+200 201 <HTTPStatus.NOT_FOUND: 404> Not Found True 200
+2 2 <Signals.SIGTERM: 15> True
+xy True 1 3 True X S.X xq True ['a', 'b'] a-b 1 x True True
+au ua ['a', 'vb'] u,v 2 3 True 3 3.0 False uuu 2 xux [<T.U: 'u'>, <T.V: 'v'>] 1u2 True True  b'u' open
+{"a": 3, "b": "u", "v": 1} [3]
+[0, 0, 0] [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)] 10 4 True True False -3 1.5 1 1 8 9 7 3 (3, 1) 8 2
+[0, 0, 0, 7, 8, 0] 7 [0, 7]
+bytearray(b'\x00\x00\x00\x05\x00\x00')
+--err--
+rc=0
+#== m11_pct
+import collections, types, os
+from typing import NamedTuple
+from fractions import Fraction
+from decimal import Decimal
+def t(f):
+    try: print(f())
+    except Exception as e: print(type(e).__name__, e)
+class M:
+    def __getitem__(s,k): print('get',k); return k*2
+class D(dict):
+    def __missing__(s,k): return '<'+k+'>'
+class P(NamedTuple): x:int; y:float
+for m in (M(), D(a=1), collections.ChainMap({'a':1}), types.MappingProxyType({'a':1}), collections.defaultdict(lambda:7), collections.UserDict(a=3), collections.OrderedDict(a=2)):
+    t(lambda: '%(a)s|%(b)s' % m)
+    t(lambda: '%(a)s|%(a)5.1f' % m)
+    t(lambda: 'x' % m)
+t(lambda: '%d-%.1f' % P(1,2.5)); t(lambda: '%d' % P(1,2)); t(lambda: '%s' % (P(1,2),)); t(lambda: 'x'%P(1,2))
+t(lambda: '%(a)s' % P(1,2)); t(lambda: 'x'%Decimal(1)); t(lambda: '%(a)s'%Decimal(1))
+t(lambda: '%(a).3f' % {'a':Fraction(1,3)}); t(lambda: '%5d|%-5i|%05d' % (Fraction(7,2),Decimal(9),Decimal(-3)))
+t(lambda: b'%d %.2f' % (Decimal(3),Fraction(1,4))); t(lambda: b'%(a)d' % {b'a':Decimal(3)}); t(lambda: '%c'%Decimal(65)); t(lambda: '%*d'%(Decimal(3),1))
+t(lambda: '%(HOME_X)s' % os.environ); t(lambda: pow(Fraction(1,2),2,3)); t(lambda: pow(2,3,Decimal(5))); t(lambda: pow(2,Decimal(3),5)); t(lambda: '%s %r %a'%(Decimal(1),Fraction(1,2),Decimal(2))); t(lambda: '%e %g %G'%(Decimal('1.5'),Fraction(1,3),Decimal('1e50')))
+t(lambda: '%d'%Decimal('nan')); t(lambda: '%d'%Decimal('1e30')); t(lambda:'%f'%Decimal('inf')); t(lambda: round(Fraction(7,2))); t(lambda: f"{Decimal('1.005'):.2f} {Fraction(1,3):.3f}")
+#-- expected
+get a
+get b
+aa|bb
+get a
+get a
+TypeError format argument 'a': %f requires a real number, not str
+x
+1|<b>
+1|  1.0
+x
+KeyError 'b'
+1|  1.0
+x
+KeyError 'b'
+1|  1.0
+x
+7|7
+7|  7.0
+x
+KeyError 'b'
+3|  3.0
+x
+KeyError 'b'
+2|  2.0
+x
+1-2.5
+TypeError not all arguments converted during string formatting (required 1, got 2)
+P(x=1, y=2)
+TypeError not all arguments converted during string formatting (required 0, got 2)
+TypeError format requires a mapping, not P
+TypeError not all arguments converted during string formatting (required 0, got 1)
+TypeError format requires a mapping, not decimal.Decimal
+0.333
+    3|9    |-0003
+b'3 0.25'
+b'3'
+TypeError format argument: %c requires an integer or a unicode character, not decimal.Decimal
+TypeError format argument 1: * requires int, not decimal.Decimal
+KeyError 'HOME_X'
+TypeError unsupported operand type(s) for ** or pow(): 'Fraction', 'int', 'int'
+3
+3
+1 Fraction(1, 2) Decimal('2')
+1.500000e+00 0.333333 1E+50
+ValueError cannot convert NaN to integer
+1000000000000000000000000000000
+inf
+4
+1.00 0.333
+--err--
+rc=0
+#== m11_pct2
+import collections
+class T2(tuple): pass
+class S2(str): pass
+class D(dict):
+    def __missing__(s,k): return k
+    def __str__(s): return 'DD'
+x='%s-%s'; x%=T2((1,2)); print(x, '%s-%s'%T2((3,4)), '%s'%D(a=1), '%r'%D(a=1), '%s'%S2('q'))
+x='%(z)s'; x%=D(); print(x, '%(k)d'%collections.Counter('kk'), '%(j)d'%collections.Counter('kk'))
+print('%s' % collections.OrderedDict(a=1), '%s'%collections.defaultdict(int,a=1), '%s'%{'a':1}, '%s %s'%({},[D()]))
+#-- expected
+1-2 3-4 DD {'a': 1} q
+z 2 0
+OrderedDict({'a': 1}) defaultdict(<class 'int'>, {'a': 1}) {'a': 1} {} [{}]
+--err--
+rc=0
+#== m10_en
+def t(s):
+    try: print(s, '=>', repr(eval(s)))
+    except Exception as e: print(s, type(e).__name__, e)
+import enum, re, stat, signal, socket, http, ipaddress, uuid
+class F(enum.IntFlag):
+    A = 1
+    B = 2
+    C = 4
+class E(enum.IntEnum):
+    P = 3
+    Q = 5
+class S(str, enum.Enum):
+    X = 'x'
+t('F.A | F.B')
+t('type(F.A | F.B)')
+t('repr(F.A | 1)')
+t('F.A & 3')
+t('~F.A')
+t('F.A ^ F.C')
+t('F.A + 1')
+t('type(F.A + 1)')
+t('F(7)')
+t('3 & F.A')
+t('1 | F.B')
+t('repr(1 | F.B)')
+t('E.P * 2')
+t('type(E.P * 2)')
+t('E.P == 3')
+t('E.P is E(3)')
+t("{3: 't'}.get(E.P)")
+t('[E.P, E.Q]')
+t("f'{E.P} {E.P:d} {E.P!s} {E.P!r} {E.P:>4}'")
+t("'%d' % E.P")
+t("'%s' % E.P")
+t("'%r' % E.P")
+t("str(E.P) + '!'")
+t('E.P.name')
+t('E.P.value')
+t('E.P.real')
+t('http.HTTPStatus.OK')
+t('http.HTTPStatus.OK + 1')
+t('repr(http.HTTPStatus(404))')
+t('http.HTTPStatus.NOT_FOUND.phrase')
+t('http.HTTPStatus.OK == 200')
+t("f'{http.HTTPStatus.OK:d}'")
+t('signal.SIGINT')
+t('signal.Signals.SIGINT + 0')
+t('repr(signal.SIGTERM)')
+t('stat.S_ISDIR(16384)')
+t("S.X + 'y'")
+t("S.X == 'x'")
+t("{'x': 1}[S.X]")
+t("'abcx'.index(S.X)")
+t("'x' in [S.X]")
+t('S.X.upper()')
+t("f'{S.X}'")
+t("''.join([S.X, 'q'])")
+t("'x'.startswith(S.X)")
+t("'axb'.split(S.X)")
+t("'axb'.replace(S.X, '-')")
+t('len(S.X)')
+t('S.X[0]')
+t('isinstance(S.X, str)')
+t("S.X < 'y'")
+class T(enum.StrEnum):
+    U = 'u'
+    V = 'v'
+t("'a' + T.U")
+t("T.U + 'a'")
+t("'auvb'.split(T.U)")
+t("','.join(T)")
+t("{'u': 2}[T.U]")
+t("{T.U: 3}['u']")
+t("T.U in {'u'}")
+t('int(E.P)')
+t('float(E.P)')
+t('bool(F(0))')
+t("'u' * E.P")
+t("'auu'.count(T.U)")
+t("'x%sx' % T.U")
+t('sorted([T.V, T.U])')
+t("T.U.join(['1', '2'])")
+t("T.U == T('u')")
+t("hash(T.U) == hash('u')")
+t("'uuu'.strip(T.U)")
+t('T.U.encode()')
+t('open.__name__')
+import json
+t("json.dumps({'a': E.P, 'b': T.U, T.V: 1})")
+t('json.dumps([F.A | F.B])')
+import math, itertools
+t('list(itertools.repeat(0, E.P))')
+t('list(itertools.combinations(range(4), E.P))')
+t('math.comb(E.Q, E.P)')
+t('max(E.P, 4)')
+t('E.P < E.Q')
+t('E.P < 4')
+t('not E.P')
+t('-E.P')
+t('E.P / 2')
+t('E.P // 2')
+t('E.P % 2')
+t('2 ** E.P')
+t('E.P ** 2')
+t('10 - E.P')
+t('round(E.P)')
+t('divmod(10, E.P)')
+t('1 << E.P')
+t('E.Q >> 1')
+x = [0] * 6
+x[E.P] = 1
+x[E.P:E.Q] = [7, 8]
+t('x')
+t('x[-E.P]')
+t('x[::E.P]')
+b = bytearray(6)
+b[E.P] = E.Q
+t('b')
+
+from typing import NamedTuple
+from decimal import Decimal
+from fractions import Fraction
+class P(NamedTuple): x:int; y:int=2
+t("{(1,2):'a'}[P(1)]"); t("{P(1):'a'}[(1,2)]"); t("P(1)==(1,2)"); t("len({P(1),(1,2)})")
+t("'%d %f %s' % (Decimal('3.7'),Decimal('1.5'),Fraction(1,2))"); t("'%.2f' % Fraction(1,3)"); t("'%x' % Decimal(1)"); t("pow(Decimal(2),3,5)"); t("'%d'%'a'"); t("'%s %s' % P(1)"); t("'a'+1"); t("int(T.U,36)")
+t("'%(u)s' % {T.U: 5}"); t("getattr('abc', T.U, 0)"); t("T.U in 'aub'"); t("'u' in T.U"); t("'u' > T.U"); t("T.V > 'u'"); t("list(map(str.upper,T))"); t("str.upper(T.U)"); t("int.bit_length(E.P)"); t("dict(zip(T,[1,2]))"); t("dict(T.U=1)") if 0 else None
+#-- expected
+F.A | F.B => <F.A|B: 3>
+type(F.A | F.B) => <flag 'F'>
+repr(F.A | 1) => '<F.A: 1>'
+F.A & 3 => <F.A: 1>
+~F.A => <F.B|C: 6>
+F.A ^ F.C => <F.A|C: 5>
+F.A + 1 => 2
+type(F.A + 1) => <class 'int'>
+F(7) => <F.A|B|C: 7>
+3 & F.A => <F.A: 1>
+1 | F.B => <F.A|B: 3>
+repr(1 | F.B) => '<F.A|B: 3>'
+E.P * 2 => 6
+type(E.P * 2) => <class 'int'>
+E.P == 3 => True
+E.P is E(3) => True
+{3: 't'}.get(E.P) => 't'
+[E.P, E.Q] => [<E.P: 3>, <E.Q: 5>]
+f'{E.P} {E.P:d} {E.P!s} {E.P!r} {E.P:>4}' => '3 3 3 <E.P: 3>    3'
+'%d' % E.P => '3'
+'%s' % E.P => '3'
+'%r' % E.P => '<E.P: 3>'
+str(E.P) + '!' => '3!'
+E.P.name => 'P'
+E.P.value => 3
+E.P.real => 3
+http.HTTPStatus.OK => <HTTPStatus.OK: 200>
+http.HTTPStatus.OK + 1 => 201
+repr(http.HTTPStatus(404)) => '<HTTPStatus.NOT_FOUND: 404>'
+http.HTTPStatus.NOT_FOUND.phrase => 'Not Found'
+http.HTTPStatus.OK == 200 => True
+f'{http.HTTPStatus.OK:d}' => '200'
+signal.SIGINT => <Signals.SIGINT: 2>
+signal.Signals.SIGINT + 0 => 2
+repr(signal.SIGTERM) => '<Signals.SIGTERM: 15>'
+stat.S_ISDIR(16384) => True
+S.X + 'y' => 'xy'
+S.X == 'x' => True
+{'x': 1}[S.X] => 1
+'abcx'.index(S.X) => 3
+'x' in [S.X] => True
+S.X.upper() => 'X'
+f'{S.X}' => 'S.X'
+''.join([S.X, 'q']) => 'xq'
+'x'.startswith(S.X) => True
+'axb'.split(S.X) => ['a', 'b']
+'axb'.replace(S.X, '-') => 'a-b'
+len(S.X) => 1
+S.X[0] => 'x'
+isinstance(S.X, str) => True
+S.X < 'y' => True
+'a' + T.U => 'au'
+T.U + 'a' => 'ua'
+'auvb'.split(T.U) => ['a', 'vb']
+','.join(T) => 'u,v'
+{'u': 2}[T.U] => 2
+{T.U: 3}['u'] => 3
+T.U in {'u'} => True
+int(E.P) => 3
+float(E.P) => 3.0
+bool(F(0)) => False
+'u' * E.P => 'uuu'
+'auu'.count(T.U) => 2
+'x%sx' % T.U => 'xux'
+sorted([T.V, T.U]) => [<T.U: 'u'>, <T.V: 'v'>]
+T.U.join(['1', '2']) => '1u2'
+T.U == T('u') => True
+hash(T.U) == hash('u') => True
+'uuu'.strip(T.U) => ''
+T.U.encode() => b'u'
+open.__name__ => 'open'
+json.dumps({'a': E.P, 'b': T.U, T.V: 1}) => '{"a": 3, "b": "u", "v": 1}'
+json.dumps([F.A | F.B]) => '[3]'
+list(itertools.repeat(0, E.P)) => [0, 0, 0]
+list(itertools.combinations(range(4), E.P)) => [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)]
+math.comb(E.Q, E.P) => 10
+max(E.P, 4) => 4
+E.P < E.Q => True
+E.P < 4 => True
+not E.P => False
+-E.P => -3
+E.P / 2 => 1.5
+E.P // 2 => 1
+E.P % 2 => 1
+2 ** E.P => 8
+E.P ** 2 => 9
+10 - E.P => 7
+round(E.P) => 3
+divmod(10, E.P) => (3, 1)
+1 << E.P => 8
+E.Q >> 1 => 2
+x => [0, 0, 0, 7, 8, 0]
+x[-E.P] => 7
+x[::E.P] => [0, 7]
+b => bytearray(b'\x00\x00\x00\x05\x00\x00')
+{(1,2):'a'}[P(1)] => 'a'
+{P(1):'a'}[(1,2)] => 'a'
+P(1)==(1,2) => True
+len({P(1),(1,2)}) => 1
+'%d %f %s' % (Decimal('3.7'),Decimal('1.5'),Fraction(1,2)) => '3 1.500000 1/2'
+'%.2f' % Fraction(1,3) => '0.33'
+'%x' % Decimal(1) TypeError format argument: %x requires an integer, not decimal.Decimal
+pow(Decimal(2),3,5) => Decimal('3')
+'%d'%'a' TypeError format argument: %d requires a real number, not str
+'%s %s' % P(1) => '1 2'
+'a'+1 TypeError can only concatenate str (not "int") to str
+int(T.U,36) => 30
+'%(u)s' % {T.U: 5} => '5'
+getattr('abc', T.U, 0) => 0
+T.U in 'aub' => True
+'u' in T.U => True
+'u' > T.U => False
+T.V > 'u' => True
+list(map(str.upper,T)) => ['U', 'V']
+str.upper(T.U) => 'U'
+int.bit_length(E.P) => 2
+dict(zip(T,[1,2])) => {<T.U: 'u'>: 1, <T.V: 'v'>: 2}
+--err--
+rc=0

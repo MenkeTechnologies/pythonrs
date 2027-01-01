@@ -447,6 +447,27 @@ cm <class '__main__.E'> 5
 6
 --err--
 rc=0
+#== m5_builtinattr
+import math, operator, functools
+class A:
+    f = len; g = math.sqrt; h = int; i = staticmethod(len); j = operator.itemgetter(0); k = print; l = functools.partial(max, 3)
+    m = str.upper; n = lambda self: 1; o = sorted
+a=A(); f=a.f; print(f([1,2]), a.g(4), a.h('3'), a.i('abc'), a.j([5])); x=a.g; print(x(9)); x=a.h; print(x('7')); x=a.k; x('hi'); x=a.l; print(x(1), a.l(9)); x=a.o; print(x([2,1]))
+try: a.m()
+except TypeError as e: print(e)
+print(a.f, a.k, a.h)
+#-- expected
+2 2.0 3 3 5
+3.0
+7
+hi
+--err--
+Traceback (most recent call last):
+  File "DIR/m5_builtinattr.py", line 5, in <module>
+    a=A(); f=a.f; print(f([1,2]), a.g(4), a.h('3'), a.i('abc'), a.j([5])); x=a.g; print(x(9)); x=a.h; print(x('7')); x=a.k; x('hi'); x=a.l; print(x(1), a.l(9)); x=a.o; print(x([2,1]))
+                                                                                                                                                  ~^^^
+TypeError: '>' not supported between instances of 'A' and 'int'
+rc=1
 #== m5_objinit2
 class M: pass
 m=M()

@@ -4778,6 +4778,9 @@ impl PyHost {
             Some(PyObj::Str(s)) => Some(s.clone()),
             // A `str` subclass instance coerces through its native payload.
             Some(PyObj::Instance(_)) => self.base_payload_any(v).and_then(|p| self.as_str(&p)),
+            // So does one CPython made, a `StrEnum` member.
+            #[cfg(feature = "stdlib-ffi")]
+            Some(PyObj::Foreign(id)) => crate::ffi::str_value(*id),
             _ => None,
         }
     }
@@ -5474,6 +5477,18 @@ impl PyHost {
         // Copy the bridge handle out before the namespace clone below borrows
         // the heap; `foreign_id` is always `None` on a native-only build.
         let foreign = self.foreign_id(module);
+        // A native module backed by CPython's exports everything CPython's does.
+        #[cfg(feature = "stdlib-ffi")]
+        if let Some(mname) = match self.get(module) {
+            Some(PyObj::Module { name, .. }) if ffi_backed(name) => Some(name.clone()),
+            _ => None,
+        } {
+            let id = crate::ffi::import(&mname)?;
+            return crate::ffi::star_names(id)?
+                .into_iter()
+                .map(|n| Ok((n.clone(), self.get_attr(module, &n)?)))
+                .collect();
+        }
         match self
             .module_slot(module)
             .map(|s| self.module_globals[s].clone())
@@ -6136,6 +6151,13 @@ fn type_object_class_name(n: &str) -> Option<String> {
     (unqualified || uninstantiable).then(|| n.to_string())
 }
 
+/// The native modules whose remaining members are CPython's, as
+/// [`module_ffi_fallback`] serves them.
+#[cfg(feature = "stdlib-ffi")]
+fn ffi_backed(mname: &str) -> bool {
+    matches!(mname, "math" | "collections" | "functools" | "contextlib")
+}
+
 /// A native-shadowed stdlib module whose native namespace is only a fast-path
 /// subset. On a miss, defer to the real CPython module over the FFI bridge so
 /// every symbol CPython's module exposes still resolves — `math.isqrt`/`trunc`/
@@ -6152,7 +6174,7 @@ fn module_ffi_fallback(
     mname: &str,
     name: &str,
 ) -> Option<Result<Value, String>> {
-    if !matches!(mname, "math" | "collections" | "functools" | "contextlib") {
+    if !ffi_backed(mname) {
         return None;
     }
     match crate::ffi::import(mname) {
@@ -6204,6 +6226,8 @@ impl PyHost {
                     prefix => format!("{prefix}{qn}"),
                 }
             }
+            #[cfg(feature = "stdlib-ffi")]
+            Some(PyObj::Foreign(id)) => crate::ffi::fq_type_name(*id),
             _ => match self.tp_name(v).as_str() {
                 "Counter" => "collections.Counter".into(),
                 tn => tn.into(),
@@ -8004,6 +8028,8 @@ impl PyHost {
                 Some(PyObj::BigInt(b)) => Some(bigint_to_f64(b)),
                 // An `int`/`float` subclass coerces through its native payload.
                 Some(PyObj::Instance(_)) => self.base_payload_num(v).and_then(|p| self.num_val(&p)),
+                #[cfg(feature = "stdlib-ffi")]
+                Some(PyObj::Foreign(id)) => crate::ffi::int_value(*id).map(|b| bigint_to_f64(&b)),
                 _ => None,
             },
             _ => None,
@@ -8060,7 +8086,15 @@ impl PyHost {
             Value::Int(n) => Some(*n),
             Value::Bool(b) => Some(*b as i64),
             // An `int` subclass instance coerces through its native payload.
-            Value::Obj(_) => self.base_payload_num(v).and_then(|p| self.as_int(&p)),
+            // So does one CPython made, an `IntEnum` member.
+            Value::Obj(_) => match self.get(v) {
+                #[cfg(feature = "stdlib-ffi")]
+                Some(PyObj::Foreign(id)) => match crate::ffi::int_index_fit(*id) {
+                    IndexFit::Fits(n) => Some(n),
+                    _ => None,
+                },
+                _ => self.base_payload_num(v).and_then(|p| self.as_int(&p)),
+            },
             _ => None,
         }
     }
@@ -8093,12 +8127,13 @@ impl PyHost {
         if let Some(n) = self.as_int(v) {
             return IndexFit::Fits(n);
         }
-        if matches!(v, Value::Obj(_)) {
-            if let Some(PyObj::BigInt(b)) = self.get(v) {
-                return IndexFit::TooLarge(b.sign() == num_bigint::Sign::Minus);
-            }
+        match self.get(v) {
+            Some(PyObj::BigInt(b)) => IndexFit::TooLarge(b.sign() == num_bigint::Sign::Minus),
+            // An `int` CPython made: an `IntEnum` member.
+            #[cfg(feature = "stdlib-ffi")]
+            Some(PyObj::Foreign(id)) => crate::ffi::int_index_fit(*id),
+            _ => IndexFit::NotInt,
         }
-        IndexFit::NotInt
     }
 
     /// A sequence subscript's integer index.
@@ -8622,7 +8657,7 @@ fn prepare_key_walk(
             // The dict stores the key OBJECT alongside its `PKey`, so
             // `{Decimal(1): 'dec'}` still reprs as `Decimal('1')` — only the
             // slot is shared, not the identity CPython shows.
-            if let Some(native) = crate::ffi::foreign_numeric_key(fid) {
+            if let Some(native) = crate::ffi::foreign_native_key(fid) {
                 let key = with_host(|h| h.to_key(&native))?;
                 collapsed.push((key.clone(), v.clone()));
                 pending_key_set(id, key);
@@ -10151,6 +10186,8 @@ impl PyHost {
             Value::Bool(b) => Some(num_bigint::BigInt::from(*b as i64)),
             Value::Obj(_) => match self.get(v) {
                 Some(PyObj::BigInt(b)) => Some(b.clone()),
+                #[cfg(feature = "stdlib-ffi")]
+                Some(PyObj::Foreign(id)) => crate::ffi::int_value(*id),
                 _ => None,
             },
             _ => None,
@@ -10831,7 +10868,7 @@ impl PyHost {
     /// and `str` — and minus `bytes`/`bytearray` too for a bytes template. A
     /// `list`, `range` or user class with `__getitem__` therefore counts, which
     /// is why `'abc' % []` is `'abc'` rather than a leftover-argument error.
-    fn pct_is_mapping(&self, args: &Value, bytes: bool) -> bool {
+    pub(crate) fn pct_is_mapping(&self, args: &Value, bytes: bool) -> bool {
         match self.get(args) {
             Some(PyObj::Dict(_))
             | Some(PyObj::List(_))
@@ -10845,6 +10882,8 @@ impl PyHost {
                 Some(p) => self.pct_is_mapping(&p, bytes),
                 None => self.class_lookup(&i.class, "__getitem__").is_some(),
             },
+            #[cfg(feature = "stdlib-ffi")]
+            Some(PyObj::Foreign(id)) => crate::ffi::is_format_mapping(*id),
             _ => false,
         }
     }
@@ -15587,8 +15626,8 @@ impl PyHost {
                         let dict = self.new_dict(d);
                         Ok(self.alloc(PyObj::MappingProxy { dict }))
                     }
-                    "match" | "search" | "fullmatch" | "findall" | "finditer" | "sub" | "subn"
-                    | "split" | "scanner" => {
+                    "prefixmatch" | "match" | "search" | "fullmatch" | "findall" | "finditer"
+                    | "sub" | "subn" | "split" | "scanner" => {
                         let func = self.alloc(PyObj::Builtin(format!("__base_method__.{name}")));
                         Ok(self.alloc(PyObj::BoundMethod {
                             recv: recv.clone(),
@@ -26078,6 +26117,14 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
             vec![
                 ("copy", h.alloc(PyObj::Builtin("copy.copy".into()))),
                 ("deepcopy", h.alloc(PyObj::Builtin("copy.deepcopy".into()))),
+                ("replace", h.alloc(PyObj::Builtin("copy.replace".into()))),
+                ("Error", h.alloc(PyObj::Builtin("copy.Error".into()))),
+                ("error", h.alloc(PyObj::Builtin("copy.Error".into()))),
+                ("__all__", {
+                    let names = ["Error", "copy", "deepcopy", "replace"];
+                    let names = names.iter().map(|n| h.new_str(*n)).collect();
+                    h.new_list(names)
+                }),
             ]
         }),
         // `functools` is native-shadowed only for `total_ordering` (which must run
@@ -26454,6 +26501,7 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
             let mut entries = with_host(|h| {
                 const FNS: &[&str] = &[
                     "compile",
+                    "prefixmatch",
                     "match",
                     "search",
                     "fullmatch",
@@ -26517,6 +26565,16 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
                 entries.push((name, with_host(|h| h.get_attr(&regex_flag, name))?));
             }
             entries.push(("RegexFlag", regex_flag));
+            let public = with_host(|h| {
+                let names = entries
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .filter(|n| !matches!(*n, "Scanner" | "DEBUG"))
+                    .map(|n| h.new_str(n))
+                    .collect();
+                h.new_list(names)
+            });
+            entries.push(("__all__", public));
             entries
         }
         // `errno` — the platform error numbers (from libc) plus the `errorcode`
@@ -26592,10 +26650,104 @@ fn import_module_inner(name: &str) -> Result<Value, String> {
                 ("EINPROGRESS", libc::EINPROGRESS),
                 ("ECANCELED", libc::ECANCELED),
                 ("ENOTSUP", libc::ENOTSUP),
+                ("ENOTBLK", libc::ENOTBLK),
+                ("ETXTBSY", libc::ETXTBSY),
+                ("EPROTO", libc::EPROTO),
+                ("ESHUTDOWN", libc::ESHUTDOWN),
+                ("ETOOMANYREFS", libc::ETOOMANYREFS),
+                ("EHOSTDOWN", libc::EHOSTDOWN),
+                ("ENETRESET", libc::ENETRESET),
+                ("EPFNOSUPPORT", libc::EPFNOSUPPORT),
+                ("ESOCKTNOSUPPORT", libc::ESOCKTNOSUPPORT),
+                ("EUSERS", libc::EUSERS),
+                ("EDQUOT", libc::EDQUOT),
+                ("ESTALE", libc::ESTALE),
+                ("EREMOTE", libc::EREMOTE),
+                ("EMULTIHOP", libc::EMULTIHOP),
+                ("ENODATA", libc::ENODATA),
+                ("ENOLINK", libc::ENOLINK),
+                ("ENOSR", libc::ENOSR),
+                ("ENOSTR", libc::ENOSTR),
+                ("ETIME", libc::ETIME),
+                ("EOWNERDEAD", libc::EOWNERDEAD),
+                ("ENOTRECOVERABLE", libc::ENOTRECOVERABLE),
             ];
-            let mut v: Vec<(&str, Value)> = Vec::with_capacity(names.len() + 1);
+            #[cfg(target_os = "macos")]
+            let platform: &[(&str, i32)] = &[
+                ("EPROCLIM", libc::EPROCLIM),
+                ("EBADRPC", libc::EBADRPC),
+                ("ERPCMISMATCH", libc::ERPCMISMATCH),
+                ("EPROGUNAVAIL", libc::EPROGUNAVAIL),
+                ("EPROGMISMATCH", libc::EPROGMISMATCH),
+                ("EPROCUNAVAIL", libc::EPROCUNAVAIL),
+                ("EFTYPE", libc::EFTYPE),
+                ("EAUTH", libc::EAUTH),
+                ("ENEEDAUTH", libc::ENEEDAUTH),
+                ("EPWROFF", libc::EPWROFF),
+                ("EDEVERR", libc::EDEVERR),
+                ("EBADEXEC", libc::EBADEXEC),
+                ("EBADARCH", libc::EBADARCH),
+                ("ESHLIBVERS", libc::ESHLIBVERS),
+                ("EBADMACHO", libc::EBADMACHO),
+                ("ENOATTR", libc::ENOATTR),
+                ("ENOPOLICY", libc::ENOPOLICY),
+                ("EQFULL", libc::EQFULL),
+                // Darwin 25's, which the libc crate does not name.
+                ("ENOTCAPABLE", 107),
+            ];
+            #[cfg(target_os = "linux")]
+            let platform: &[(&str, i32)] = &[
+                ("ECHRNG", libc::ECHRNG),
+                ("EL2NSYNC", libc::EL2NSYNC),
+                ("EL3HLT", libc::EL3HLT),
+                ("EL3RST", libc::EL3RST),
+                ("ELNRNG", libc::ELNRNG),
+                ("EUNATCH", libc::EUNATCH),
+                ("ENOCSI", libc::ENOCSI),
+                ("EL2HLT", libc::EL2HLT),
+                ("EBADE", libc::EBADE),
+                ("EBADR", libc::EBADR),
+                ("EXFULL", libc::EXFULL),
+                ("ENOANO", libc::ENOANO),
+                ("EBADRQC", libc::EBADRQC),
+                ("EBADSLT", libc::EBADSLT),
+                ("EDEADLOCK", libc::EDEADLOCK),
+                ("EBFONT", libc::EBFONT),
+                ("ENONET", libc::ENONET),
+                ("ENOPKG", libc::ENOPKG),
+                ("EADV", libc::EADV),
+                ("ESRMNT", libc::ESRMNT),
+                ("ECOMM", libc::ECOMM),
+                ("EDOTDOT", libc::EDOTDOT),
+                ("ENOTUNIQ", libc::ENOTUNIQ),
+                ("EBADFD", libc::EBADFD),
+                ("EREMCHG", libc::EREMCHG),
+                ("ELIBACC", libc::ELIBACC),
+                ("ELIBBAD", libc::ELIBBAD),
+                ("ELIBSCN", libc::ELIBSCN),
+                ("ELIBMAX", libc::ELIBMAX),
+                ("ELIBEXEC", libc::ELIBEXEC),
+                ("ERESTART", libc::ERESTART),
+                ("ESTRPIPE", libc::ESTRPIPE),
+                ("EUCLEAN", libc::EUCLEAN),
+                ("ENOTNAM", libc::ENOTNAM),
+                ("ENAVAIL", libc::ENAVAIL),
+                ("EISNAM", libc::EISNAM),
+                ("EREMOTEIO", libc::EREMOTEIO),
+                ("ENOMEDIUM", libc::ENOMEDIUM),
+                ("EMEDIUMTYPE", libc::EMEDIUMTYPE),
+                ("ENOKEY", libc::ENOKEY),
+                ("EKEYEXPIRED", libc::EKEYEXPIRED),
+                ("EKEYREVOKED", libc::EKEYREVOKED),
+                ("EKEYREJECTED", libc::EKEYREJECTED),
+                ("ERFKILL", libc::ERFKILL),
+                ("EHWPOISON", libc::EHWPOISON),
+            ];
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let platform: &[(&str, i32)] = &[];
+            let mut v: Vec<(&str, Value)> = Vec::with_capacity(names.len() + platform.len() + 1);
             let mut ec: DictMap = DictMap::default();
-            for (n, val) in names {
+            for (n, val) in names.iter().chain(platform) {
                 v.push((n, Value::Int(*val as i64)));
                 let key = PKey::Int(*val as i64);
                 if !ec.contains_key(&key) {
