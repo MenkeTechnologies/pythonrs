@@ -722,9 +722,9 @@ checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
 name = "fusevm"
-version = "0.26.10"
+version = "0.26.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69e8f11425d704c63ac07dd6085f61d2b6b6280026064e5e79a0a198a357dc5a"
+checksum = "55f9f09aa97a2bf3ee23bd026d216a1d94624fabddc333d5bb96a0c3de9dc01c"
 dependencies = [
  "base64",
  "bincode",
