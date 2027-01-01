@@ -1210,6 +1210,9 @@ written.
 - **Exceptions raised in a native callback keep their class** when a CPython
   caller compares, prints or subscripts the object: `functools.reduce(max, …)`
   over unorderable values was a `RuntimeError`.
+- **The bridge builds its class-mirror helper once.** Two threads crossing their
+  first class at the same moment each ran it, and the second run replaced the
+  mirrors' metaclass, so a later subclass mirror failed with a metaclass conflict.
 - **`for`/`with`/comprehension targets, `*` after `**`, undecodable literals
   and late positional class sub-patterns are positioned `SyntaxError`s.** An
   invalid `for` or comprehension target was the compiler's unpositioned

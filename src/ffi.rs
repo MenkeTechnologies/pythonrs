@@ -1629,29 +1629,29 @@ pub fn prepare_foreign_class(
 /// program never wrote: `class C(Mixin, SomeABC)` would meet a metaclass
 /// conflict over it, and a class derived from the mirror would inherit it.
 struct PlainMetaclass<'a, 'py> {
-    mirrors: &'a [Bound<'py, PyAny>],
-    metas: Vec<*mut pyo3::ffi::PyTypeObject>,
+    /// Each mirror this guard changed, with its metaclass. One another thread's
+    /// guard already shows as plain is that guard's to restore.
+    changed: Vec<(&'a Bound<'py, PyAny>, *mut pyo3::ffi::PyTypeObject)>,
 }
 
 impl<'a, 'py> PlainMetaclass<'a, 'py> {
     fn new(mirrors: &'a [Bound<'py, PyAny>]) -> Self {
-        let metas = mirrors
+        let plain = &raw mut pyo3::ffi::PyType_Type;
+        let changed = mirrors
             .iter()
             // SAFETY: the GIL is held and each mirror is alive. `type` has the
             // layout of the heap metaclass it stands in for, which the saved
             // pointer and the mirrors' own references keep alive.
-            .map(|m| unsafe {
-                let ty = &mut (*m.as_ptr()).ob_type;
-                std::mem::replace(ty, &raw mut pyo3::ffi::PyType_Type)
-            })
+            .map(|m| unsafe { (m, std::mem::replace(&mut (*m.as_ptr()).ob_type, plain)) })
+            .filter(|(_, meta)| *meta != plain)
             .collect();
-        PlainMetaclass { mirrors, metas }
+        PlainMetaclass { changed }
     }
 }
 
 impl Drop for PlainMetaclass<'_, '_> {
     fn drop(&mut self) {
-        for (m, meta) in self.mirrors.iter().zip(&self.metas) {
+        for (m, meta) in &self.changed {
             // SAFETY: as above; the pointer is the one this guard replaced.
             unsafe { (*m.as_ptr()).ob_type = *meta };
         }
@@ -2491,11 +2491,20 @@ fn with_identity<R>(f: impl FnOnce(&std::cell::RefCell<BridgeIdentity>) -> R) ->
 /// with, and `make_mirror`. Calling a pristine mirror constructs the NATIVE
 /// class (`pickle` rebuilding `P(*args)` from a `__reduce__`), and any change
 /// to a mirror detaches it from the native class.
+///
+/// It is built once, a second thread waiting for the first: building it can hand
+/// the GIL over, a second run would rebind the module's `PyrsMirror`, and mirrors
+/// made with two such metaclasses cannot derive from each other.
 fn mirror_helper(py: Python) -> Result<Bound<PyAny>, String> {
-    static HELPER: OnceLock<Py<PyAny>> = OnceLock::new();
-    if let Some(m) = HELPER.get() {
-        return Ok(m.bind(py).clone());
+    use pyo3::sync::OnceLockExt;
+    static HELPER: OnceLock<Result<Py<PyAny>, String>> = OnceLock::new();
+    match HELPER.get_or_init_py_attached(py, || build_mirror_helper(py)) {
+        Ok(m) => Ok(m.bind(py).clone()),
+        Err(e) => Err(e.clone()),
     }
+}
+
+fn build_mirror_helper(py: Python) -> Result<Py<PyAny>, String> {
     let code = cr#"
 import types
 
@@ -2659,8 +2668,7 @@ def make_signature(varnames, argcount, posonly, kwonly, flags, defaults, kwdefau
     install(wrap_pyfunction!(_native_class, &module))?;
     install(wrap_pyfunction!(_native_new, &module))?;
     install(wrap_pyfunction!(_detach, &module))?;
-    let _ = HELPER.set(module.clone().into_any().unbind());
-    Ok(module.into_any())
+    Ok(module.into_any().unbind())
 }
 
 /// The native class a pristine mirror stands for, as a callable that
