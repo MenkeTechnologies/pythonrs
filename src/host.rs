@@ -9432,7 +9432,7 @@ fn rc_quot(a: f64, (br, bi): (f64, f64)) -> Option<(f64, f64)> {
 /// `_Py_cr_quot`: a complex number divided by a real one, part by part.
 /// `None` is the `EDOM` of a zero divisor.
 fn cr_quot((ar, ai): (f64, f64), b: f64) -> Option<(f64, f64)> {
-    (b != 0.0).then(|| (ar / b, ai / b))
+    (b != 0.0).then_some((ar / b, ai / b))
 }
 
 /// One of `complex`'s four arithmetic operators, `COMPLEX_BINOP` in
