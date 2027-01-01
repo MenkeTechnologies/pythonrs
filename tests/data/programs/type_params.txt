@@ -276,31 +276,21 @@ class H[**P]: f: Callable[P, int]
 print(H[[int, str]], H[int,str], H.__parameters__)
 class Arr[*Shape]: pass
 print(Arr[int, str], Arr[()], Arr.__parameters__, Arr.__orig_bases__)
-class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+try:
+    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+except TypeError as e: print(e, [t.tb_lineno for t in (e.__traceback__, e.__traceback__.tb_next)])
 print([p.__default__ for p in Df.__type_params__], Df[str])
 #-- expected
 3 {'f': typing.Callable[P, R], 'return': typing.Callable[P, R]}
 __main__.H[[int, str]] __main__.H[[int, str]] (P,)
 __main__.Arr[int, str] __main__.Arr[()] (Shape,) (typing.Generic[typing.Unpack[Shape]],)
+Type parameter with a default follows TypeVarTuple [13, 13]
 --err--
 Traceback (most recent call last):
-  File "DIR/tp_paramspec.py", line 12, in <module>
-    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
-  File "DIR/tp_paramspec.py", line 12, in <generic parameters of Df>
-    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
-  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 1398, in __init__
-    self.__parameters__ = _collect_type_parameters(
-                          ~~~~~~~~~~~~~~~~~~~~~~~~^
-        args,
-        ^^^^^
-        enforce_default_ordering=enforce_default_ordering,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 295, in _collect_type_parameters
-    raise TypeError('Type parameter with a default'
-                    ' follows TypeVarTuple')
-TypeError: Type parameter with a default follows TypeVarTuple
+  File "DIR/tp_paramspec.py", line 15, in <module>
+    print([p.__default__ for p in Df.__type_params__], Df[str])
+                                  ^^
+NameError: name 'Df' is not defined
 rc=1
 #== tp_variance
 class C[T_co, T_contra: str]: pass

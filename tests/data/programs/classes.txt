@@ -61,28 +61,13 @@ print([p.__default__ for p in Df.__type_params__], Df[str])
 --err--
 rc=0
 #== m1_deftb
-class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+try:
+    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+except TypeError as e: print(e, [t.tb_lineno for t in (e.__traceback__, e.__traceback__.tb_next)])
 #-- expected
+Type parameter with a default follows TypeVarTuple [2, 2]
 --err--
-Traceback (most recent call last):
-  File "DIR/m1_deftb.py", line 1, in <module>
-    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
-  File "DIR/m1_deftb.py", line 1, in <generic parameters of Df>
-    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
-  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 1398, in __init__
-    self.__parameters__ = _collect_type_parameters(
-                          ~~~~~~~~~~~~~~~~~~~~~~~~^
-        args,
-        ^^^^^
-        enforce_default_ordering=enforce_default_ordering,
-        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    )
-    ^
-  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 295, in _collect_type_parameters
-    raise TypeError('Type parameter with a default'
-                    ' follows TypeVarTuple')
-TypeError: Type parameter with a default follows TypeVarTuple
-rc=1
+rc=0
 #== m1_subclass_plain
 import typing
 T=typing.TypeVar('T')
