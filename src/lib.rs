@@ -20,6 +20,7 @@ pub mod compiler;
 pub mod dap;
 pub mod embed;
 pub mod excgroup;
+pub mod excinit;
 pub mod excunicode;
 pub mod extensions;
 #[cfg(feature = "stdlib-ffi")]
@@ -44,6 +45,7 @@ pub mod suggest;
 pub mod symtable;
 pub mod tbcolor;
 pub mod tiers;
+pub mod typeparams;
 pub mod unparse;
 
 pub use embed::run_program;
@@ -342,6 +344,9 @@ fn render_positioned(head: &str, mut pos: parser::SyntaxPos, src: &str, filename
     // `-c` code and `<stdin>` show none.
     if pos.text.is_none() && !filename.starts_with('<') {
         pos.text = pos.lineno.and_then(|l| parser::source_line(src, l, true));
+    }
+    if filename != "<string>" {
+        parser::for_file_input(&mut pos);
     }
     format!("{}\n", parser::render_syntax_head(&pos, head, filename))
 }

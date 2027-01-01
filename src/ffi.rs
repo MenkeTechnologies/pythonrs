@@ -1429,7 +1429,11 @@ pub fn foreign_eq_prim(fid: u32, prim: Prim) -> bool {
 /// keys, and so must this. `int` is tried before `float` so a large exact
 /// integer is not forced through a lossy float.
 ///
-/// Returns `None` for anything with no exact numeric equivalent — a `datetime`,
+/// A `str`, `bytes` or `tuple` subclass (a `StrEnum` member, a
+/// `typing.NamedTuple`) keys as its plain value on the same terms: it must still
+/// compare and hash as one.
+///
+/// Returns `None` for anything with no exact native equivalent — a `datetime`,
 /// a plain `Enum` member (which compares equal to nothing), `Fraction(1, 3)`.
 #[cfg(feature = "stdlib-ffi")]
 pub fn foreign_numeric_key(fid: u32) -> Option<Value> {
@@ -1480,6 +1484,8 @@ pub fn foreign_hash(id: u32) -> Result<i64, String> {
 pub struct PreparedClass {
     /// `(resolved bases, bases, metaclass, namespace, keywords)`.
     parts: Py<PyAny>,
+    /// The mirrors among its bases that stand for classes with no metaclass.
+    mirrors: Vec<Py<PyAny>>,
     /// The namespace, when the metaclass prepared one of its own (Enum's
     /// `_EnumDict`), which the body then stores through name by name. `None` for
     /// a plain `dict`, filled when the body is done.
@@ -1507,16 +1513,30 @@ pub fn prepare_foreign_class(
             }
             Ok(())
         })?;
-        let bases_tuple = with_host(|h| -> Result<_, String> {
+        let (bases_tuple, mirrors) = with_host(|h| -> Result<_, String> {
             let base_objs: Vec<Bound<PyAny>> = bases
                 .iter()
                 .map(|b| value_to_py(h, py, b))
                 .collect::<Result<_, _>>()?;
-            PyTuple::new(py, &base_objs).map_err(|e| e.to_string())
+            let plain = |b: &Value| match h.get(b) {
+                Some(PyObj::Class(c)) => h.classes.get(c).is_some_and(|d| d.metaclass == "type"),
+                _ => false,
+            };
+            let mirrors: Vec<Bound<PyAny>> = bases
+                .iter()
+                .zip(&base_objs)
+                .filter(|(b, _)| plain(b))
+                .map(|(_, o)| o.clone())
+                .collect();
+            let tuple = PyTuple::new(py, &base_objs).map_err(|e| e.to_string())?;
+            Ok((tuple, mirrors))
         })?;
-        let parts = class_helper(py, "prepare")?
-            .call1((name, bases_tuple, kwds_dict))
-            .map_err(|e| pyerr_to_error(py, &e))?;
+        let parts = {
+            let _plain = PlainMetaclass::new(&mirrors);
+            class_helper(py, "prepare")?
+                .call1((name, bases_tuple, kwds_dict))
+                .map_err(|e| pyerr_to_error(py, &e))?
+        };
         let ns = parts.get_item(3).map_err(|e| e.to_string())?;
         let namespace = (!ns.is_exact_instance_of::<PyDict>()).then(|| {
             let id = store(ns.unbind());
@@ -1524,9 +1544,44 @@ pub fn prepare_foreign_class(
         });
         Ok(PreparedClass {
             parts: parts.unbind(),
+            mirrors: mirrors.into_iter().map(Bound::unbind).collect(),
             namespace,
         })
     })
+}
+
+/// Shows CPython the mirrors of plain native classes as plain classes for as
+/// long as it lives. A mirror's metaclass is this bridge's own, which the
+/// program never wrote: `class C(Mixin, SomeABC)` would meet a metaclass
+/// conflict over it, and a class derived from the mirror would inherit it.
+struct PlainMetaclass<'a, 'py> {
+    mirrors: &'a [Bound<'py, PyAny>],
+    metas: Vec<*mut pyo3::ffi::PyTypeObject>,
+}
+
+impl<'a, 'py> PlainMetaclass<'a, 'py> {
+    fn new(mirrors: &'a [Bound<'py, PyAny>]) -> Self {
+        let metas = mirrors
+            .iter()
+            // SAFETY: the GIL is held and each mirror is alive. `type` has the
+            // layout of the heap metaclass it stands in for, which the saved
+            // pointer and the mirrors' own references keep alive.
+            .map(|m| unsafe {
+                let ty = &mut (*m.as_ptr()).ob_type;
+                std::mem::replace(ty, &raw mut pyo3::ffi::PyType_Type)
+            })
+            .collect();
+        PlainMetaclass { mirrors, metas }
+    }
+}
+
+impl Drop for PlainMetaclass<'_, '_> {
+    fn drop(&mut self) {
+        for (m, meta) in self.mirrors.iter().zip(&self.metas) {
+            // SAFETY: as above; the pointer is the one this guard replaced.
+            unsafe { (*m.as_ptr()).ob_type = *meta };
+        }
+    }
 }
 
 /// Create the class `prepared` for from its body's `members`, through its
@@ -1550,9 +1605,17 @@ pub fn build_foreign_class(
             }
             Ok(())
         })?;
-        let cls = class_helper(py, "create")?
-            .call1((name, prepared.parts, members_dict))
-            .map_err(|e| pyerr_to_error(py, &e))?;
+        let mirrors: Vec<Bound<PyAny>> = prepared
+            .mirrors
+            .iter()
+            .map(|m| m.bind(py).clone())
+            .collect();
+        let cls = {
+            let _plain = PlainMetaclass::new(&mirrors);
+            class_helper(py, "create")?
+                .call1((name, prepared.parts, members_dict))
+                .map_err(|e| pyerr_to_error(py, &e))?
+        };
         let id = store(cls.unbind());
         Ok(with_host(|h| h.alloc(PyObj::Foreign(id))))
     })
@@ -1609,6 +1672,147 @@ def create(name, prepared, members):
         }
     };
     module.getattr(name).map_err(|e| e.to_string())
+}
+
+/// The PEP 695 parameter list `specs` describes, as source, with each bound and
+/// default a call of a helper in `scope`. The source is compiled by CPython, so
+/// its parameters are its own objects and evaluate lazily.
+fn type_param_source(
+    py: Python,
+    specs: &[crate::typeparams::TypeParamSpec],
+    scope: &Bound<PyDict>,
+) -> Result<String, String> {
+    use crate::host::TypeVarKind;
+    let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    let all = names.join(", ");
+    let bind = |helper: &str, f: &Value| -> Result<String, String> {
+        let f = with_host(|h| value_to_py(h, py, f))?;
+        scope.set_item(helper, f).map_err(|e| e.to_string())?;
+        Ok(format!("{helper}({all})"))
+    };
+    let mut items = Vec::with_capacity(specs.len());
+    for (i, s) in specs.iter().enumerate() {
+        let stars = match s.kind {
+            TypeVarKind::TypeVar => "",
+            TypeVarKind::TypeVarTuple => "*",
+            TypeVarKind::ParamSpec => "**",
+        };
+        let mut item = format!("{stars}{}", s.name);
+        if !matches!(s.bound, Value::Undef) {
+            let call = bind(&format!("_pyrs_bound{i}"), &s.bound)?;
+            item += &if s.constrained {
+                // A tuple display is what makes it a constraint list.
+                format!(": (*{call},)")
+            } else {
+                format!(": {call}")
+            };
+        }
+        if !matches!(s.default, Value::Undef) {
+            item += &format!(" = {}", bind(&format!("_pyrs_default{i}"), &s.default)?);
+        }
+        items.push(item);
+    }
+    Ok(match items.is_empty() {
+        true => String::new(),
+        false => format!("[{}]", items.join(", ")),
+    })
+}
+
+/// Run `source` in `scope` and read back the name `_pyrs_r`. `None` when the
+/// linked CPython predates the syntax.
+fn run_type_source(
+    py: Python,
+    source: &str,
+    scope: &Bound<PyDict>,
+) -> Result<Option<Value>, String> {
+    let exec = py
+        .import("builtins")
+        .and_then(|m| m.getattr("exec"))
+        .map_err(|e| e.to_string())?;
+    match exec.call1((source, scope)) {
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PySyntaxError>(py) => return Ok(None),
+        Err(e) => return Err(pyerr_to_error(py, &e)),
+        Ok(_) => {}
+    }
+    let value = scope
+        .get_item("_pyrs_r")
+        .map_err(|e| e.to_string())?
+        .ok_or("ffi: no type object")?;
+    with_host(|h| py_to_value(h, py, &value)).map(Some)
+}
+
+/// A namespace whose `__name__` is `module`, which the objects made in it record.
+fn type_scope<'py>(py: Python<'py>, module: &Value) -> Result<Bound<'py, PyDict>, String> {
+    let scope = PyDict::new(py);
+    let module = with_host(|h| value_to_py(h, py, module))?;
+    scope
+        .set_item("__name__", module)
+        .map_err(|e| e.to_string())?;
+    Ok(scope)
+}
+
+/// CPython's `TypeVar`/`TypeVarTuple`/`ParamSpec` objects for `specs`, as a
+/// tuple. `None` when this CPython cannot make them.
+pub fn type_params(
+    module: &Value,
+    specs: &[crate::typeparams::TypeParamSpec],
+) -> Result<Option<Value>, String> {
+    if !init() {
+        return Ok(None);
+    }
+    Python::attach(|py| {
+        let scope = type_scope(py, module)?;
+        let params = type_param_source(py, specs, &scope)?;
+        let source = format!("def _pyrs_f{params}(): pass\n_pyrs_r = _pyrs_f.__type_params__\n");
+        run_type_source(py, &source, &scope)
+    })
+}
+
+/// `statement`, which binds `name`, inside the classes and functions the
+/// dotted `prefix` of a qualified name lists (`C.f.<locals>`), so that CPython
+/// qualifies what it makes the same way. Binds `_pyrs_r` to it.
+fn nest_source(prefix: &[&str], statement: &str, name: &str, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    match prefix {
+        [] => format!("{pad}{statement}\n{pad}_pyrs_r = {name}\n"),
+        [function, "<locals>", rest @ ..] => {
+            let body = nest_source(rest, statement, name, indent + 1);
+            format!(
+                "{pad}def {function}():\n{body}{pad} return _pyrs_r\n{pad}_pyrs_r = {function}()\n"
+            )
+        }
+        [class, rest @ ..] => {
+            let body = nest_source(rest, statement, name, indent + 1);
+            format!("{pad}class {class}:\n{body}{pad}_pyrs_r = {class}._pyrs_r\n")
+        }
+    }
+}
+
+/// CPython's `TypeAliasType` for `type name[specs] = evaluate(params)`, `name`
+/// being the last part of `qualname`. `None` when this CPython cannot make one.
+pub fn type_alias(
+    module: &Value,
+    qualname: &str,
+    evaluate: &Value,
+    specs: &[crate::typeparams::TypeParamSpec],
+) -> Result<Option<Value>, String> {
+    if !init() {
+        return Ok(None);
+    }
+    Python::attach(|py| {
+        let scope = type_scope(py, module)?;
+        let params = type_param_source(py, specs, &scope)?;
+        let evaluate = with_host(|h| value_to_py(h, py, evaluate))?;
+        scope
+            .set_item("_pyrs_value", evaluate)
+            .map_err(|e| e.to_string())?;
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        let mut prefix: Vec<&str> = qualname.split('.').collect();
+        let name = prefix.pop().unwrap_or(qualname);
+        let statement = format!("type {name}{params} = _pyrs_value({})", names.join(", "));
+        let source = nest_source(&prefix, &statement, name, 0);
+        run_type_source(py, &source, &scope)
+    })
 }
 
 // ── exceptions across the bridge ─────────────────────────────────────────────
@@ -2273,7 +2477,28 @@ def _mirror_new(cls, /, *args, **kwargs):
         return object.__new__(cls)
     return new(cls, *args, **kwargs)
 
-def make_mirror(name, bases, members, native_new, builtin_base):
+_building = False
+
+def subclass_hook(hook):
+    # `type.__new__` runs the nearest base's `__init_subclass__` on every class
+    # it builds. For a native class the program's hook already ran when the
+    # class statement executed, so it must not run again for the class's mirror
+    # (on the mirror, with the host borrowed). A class CPython itself builds over
+    # the mirror (`class C(B, Generic[T])`) does run it.
+    def __init_subclass__(cls, /, **kwargs):
+        if not _building:
+            return getattr(hook, "__func__", hook)(cls, **kwargs)
+    return classmethod(__init_subclass__)
+
+def make_mirror(*args):
+    global _building
+    outer, _building = _building, True
+    try:
+        return _make_mirror(*args)
+    finally:
+        _building = outer
+
+def _make_mirror(name, bases, members, native_new, builtin_base):
     def body(ns):
         for k in members:
             ns[k] = members[k]
@@ -2452,16 +2677,13 @@ fn class_mirror<'py>(
         .unwrap_or_default();
     let ns_dict = PyDict::new(py);
     for (k, val) in &members {
-        // `type.__new__` runs the nearest base's `__init_subclass__` on every
-        // class it builds. The program's hook already ran, on the program's
-        // class, when the class statement executed; building a subclass's
-        // mirror must not run it again (on the mirror, with the host borrowed),
-        // so the hook stays off the mirror and `object.__init_subclass__` —
-        // a no-op — is what the mirror's subclasses inherit.
+        let mut pv = value_to_py(host, py, val)?;
         if k == "__init_subclass__" {
-            continue;
+            pv = mirror_helper(py)?
+                .getattr("subclass_hook")
+                .and_then(|f| f.call1((pv,)))
+                .map_err(|e| e.to_string())?;
         }
-        let pv = value_to_py(host, py, val)?;
         ns_dict
             .set_item(k.as_str(), pv)
             .map_err(|e| e.to_string())?;
@@ -6545,6 +6767,26 @@ pub fn repr_of(id: u32) -> String {
             Err(e) => e,
         },
     )
+}
+
+/// How a generic alias or a union names the argument `id`
+/// (`_Py_typing_type_repr`): a class by its qualified name, a nested alias and
+/// anything that is not a class by its `repr`.
+pub fn type_repr(id: u32) -> String {
+    Python::attach(|py| {
+        let named = fetch(py, id).ok().and_then(|o| {
+            if o.hasattr("__origin__").ok()? && o.hasattr("__args__").ok()? {
+                return None;
+            }
+            let qualname = o.getattr("__qualname__").ok()?.str().ok()?.to_string();
+            let module = o.getattr("__module__").ok().filter(|m| !m.is_none())?;
+            Some(match module.str().ok()?.to_string().as_str() {
+                "builtins" => qualname,
+                module => format!("{module}.{qualname}"),
+            })
+        });
+        named.unwrap_or_else(|| repr_of(id))
+    })
 }
 
 /// `repr(module)` for a module whose `__spec__` is the CPython `ModuleSpec`

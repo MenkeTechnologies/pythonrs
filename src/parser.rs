@@ -361,6 +361,19 @@ pub fn for_eval_input(err: String, src: &str) -> String {
     out
 }
 
+/// Re-read a syntax error in a script or standard input, which CPython
+/// tokenizes from the file, line by line: an error positioned past the end of
+/// the last line for want of a token there (end offset -1) is at offset 0.
+pub fn for_file_input(pos: &mut SyntaxPos) {
+    let past_end = pos
+        .text
+        .as_ref()
+        .map(|t| t.trim_end_matches('\n').chars().count() as i64 + 1);
+    if pos.end_offset == Some(-1) && pos.offset == past_end {
+        pos.offset = Some(0);
+    }
+}
+
 /// The line `lineno` of `src` as a syntax error's `text`: with its newline for
 /// an error the PARSER raised (CPython's parser sees every line newline-
 /// terminated), without it for one the tokenizer raised past the last newline.
@@ -698,6 +711,15 @@ fn spanned(e: Expr, line: u32, start: u32, end: u32, anchor_start: u32, anchor_e
     )
 }
 
+/// PEP 646: the annotation `*inner` — the one value the star unpacks to,
+/// `(*inner,)[0]`.
+fn sole_unpacked(inner: Expr) -> Expr {
+    Expr::Subscript(
+        Box::new(Expr::Tuple(vec![Expr::Starred(Box::new(inner))])),
+        Box::new(Expr::Int(0)),
+    )
+}
+
 impl Parser {
     fn new(toks: Vec<Token>, deferred: Option<String>, src: &str) -> Parser {
         Parser {
@@ -962,30 +984,35 @@ impl Parser {
     fn unexpected_unindent(&self) -> String {
         let next = self.toks[self.pos..]
             .iter()
-            .find(|t| !matches!(t.tok, Tok::Dedent))
-            .filter(|t| !matches!(t.tok, Tok::Eof));
+            .find(|t| !matches!(t.tok, Tok::Dedent));
+        // A stream the tokenizer cut short at a bad dedent ends here: its
+        // deferred error is what CPython raises.
+        if let (Some(d), true) = (
+            &self.deferred,
+            next.map_or(true, |t| matches!(t.tok, Tok::Eof)),
+        ) {
+            return d.clone();
+        }
+        self.err_at_layout("IndentationError", "unexpected unindent")
+    }
+
+    /// An error at the current token, which may be one that has no text. A
+    /// dedent before a statement is positioned at that statement's indentation
+    /// width, and the end of the input just past the end of the last line; the
+    /// end offset is then -1.
+    fn err_at_layout(&self, class: &str, msg: &str) -> String {
+        let next = self.toks[self.pos..]
+            .iter()
+            .find(|t| !matches!(t.tok, Tok::Dedent));
         let (line, offset) = match next {
-            Some(t) => (t.line, t.col as i64),
-            None => {
-                // A stream the tokenizer cut short at a bad dedent ends here:
-                // its deferred error is what CPython raises.
-                if let Some(d) = &self.deferred {
-                    return d.clone();
-                }
-                let nl = self.toks[..self.pos]
-                    .iter()
-                    .rev()
-                    .find(|t| !matches!(t.tok, Tok::Dedent | Tok::Indent));
-                nl.map_or((self.line(), 0), |t| (t.line, t.col as i64 + 1))
+            Some(t) if matches!(t.tok, Tok::Eof) => {
+                let last = self.lines.last().map_or(0, |l| l.chars().count());
+                (self.lines.len() as u32, last as i64 + 1)
             }
+            Some(t) if matches!(self.cur(), Tok::Dedent) => (t.line, t.col as i64),
+            _ => return self.err_span_as(class, msg, self.pos, self.pos),
         };
-        at_pos(
-            "IndentationError: unexpected unindent",
-            line,
-            offset,
-            line,
-            -1,
-        )
+        at_pos(&format!("{class}: {msg}"), line, offset, line, -1)
     }
 
     /// A syntax error spanning tokens `from..=to`, in CPython's terms: the
@@ -1158,6 +1185,18 @@ impl Parser {
         if self.misplaced.is_none() {
             let e = self.compiler_err_span(msg, from, to);
             self.misplaced = Some(format!("{e}{SYNTAX_FIELD}nosrc=1"));
+        }
+    }
+
+    /// Record an error CPython's symbol table raises over tokens `from..=to`
+    /// (`args == (msg,)`), the first one winning.
+    fn note_symtable_error(&mut self, msg: &str, from: usize, to: usize) {
+        if self.misplaced.is_none() {
+            let span = self.token_span(from, to);
+            self.misplaced = Some(crate::symtable::symtable_error(
+                &format!("SyntaxError: {msg}"),
+                span,
+            ));
         }
     }
 
@@ -1604,12 +1643,7 @@ impl Parser {
         if self.at_newline() {
             self.skip_newlines();
             if !matches!(self.cur(), Tok::Indent) {
-                return Err(self.err_span_as(
-                    "IndentationError",
-                    &format!("expected an indented block after {desc} on line {kw_line}"),
-                    self.pos,
-                    self.pos,
-                ));
+                return Err(self.missing_block(desc, kw_line));
             }
             self.advance(); // Indent
                             // `block` → `statements` → `_loop1`, each statement under them.
@@ -1631,6 +1665,14 @@ impl Parser {
             self.under(block, |p| p.parse_simple_line(&mut body))?;
             Ok(body)
         }
+    }
+
+    /// The block a `:` at the end of a line calls for is not there.
+    fn missing_block(&self, desc: &str, kw_line: u32) -> String {
+        self.err_at_layout(
+            "IndentationError",
+            &format!("expected an indented block after {desc} on line {kw_line}"),
+        )
     }
 
     /// `statement`: one level, over a compound statement or a line of simple
@@ -1875,6 +1917,10 @@ impl Parser {
                 // `type` is a soft keyword: a type alias statement only when a
                 // name and then `=` or a `[` type-parameter list follow it.
                 "type" if self.looks_like_type_alias() => return self.parse_type_alias(out, line),
+                // `type NAME` and then neither: no other rule reads two names.
+                "type" if self.name_follows() => {
+                    return Err(self.err_span("invalid syntax", self.pos + 2, self.pos + 2))
+                }
                 _ => {}
             }
         }
@@ -1883,13 +1929,17 @@ impl Parser {
 
     /// `type NAME =` / `type NAME[`: the PEP 695 `type_alias` rule's start.
     fn looks_like_type_alias(&self) -> bool {
-        let tok = |i: usize| self.toks.get(self.pos + i).map(|t| &t.tok);
-        let name = match tok(1) {
+        let after = self.toks.get(self.pos + 2).map(|t| &t.tok);
+        self.name_follows() && matches!(after, Some(Tok::Op(o)) if o == "=" || o == "[")
+    }
+
+    /// Whether the token after the current one is a name.
+    fn name_follows(&self) -> bool {
+        match self.toks.get(self.pos + 1).map(|t| &t.tok) {
             Some(Tok::Name(n)) => !is_keyword(n),
             Some(Tok::Ident(_)) => true,
             _ => false,
-        };
-        name && matches!(tok(2), Some(Tok::Op(o)) if o == "=" || o == "[")
+        }
     }
 
     /// `type NAME [type_params] = expression` (PEP 695).
@@ -2334,8 +2384,8 @@ impl Parser {
         let mut decorators = Vec::new();
         while self.eat_op("@") {
             decorators.push(self.under(decorator, Self::parse_namedexpr)?);
-            if self.at_newline() {
-                self.advance();
+            if !matches!(self.cur(), Tok::Newline | Tok::Eof) {
+                return Err(self.err_here("invalid syntax"));
             }
             self.skip_newlines();
         }
@@ -2356,79 +2406,110 @@ impl Parser {
             match self.cur() {
                 Tok::Dedent => return Err(self.unexpected_unindent()),
                 Tok::Indent => return Err(self.unexpected_indent()),
+                Tok::Eof => {
+                    let last = self.lines.len() as u32;
+                    return Err(at_pos("SyntaxError: invalid syntax", last, 0, last, 0));
+                }
                 _ => {}
             }
-            let _ = line;
-            Err("SyntaxError: invalid syntax".to_string())
+            Err(self.err_here("invalid syntax"))
         }
     }
 
-    /// PEP 695: parse an optional type-parameter list after a class/def/`type`
-    /// name (`class C[T]`, `def f[T, *Ts, **P]`) and return each parameter's
-    /// name and kind. Bounds/constraints/defaults (`[T: int]`, `[T = str]`) are
-    /// consumed and discarded. A `type` alias creates real `TypeVar`-likes from
-    /// these; for a class/def, [`bind_type_params`] binds each name to `object`
-    /// in the enclosing scope so an annotation like `-> T` resolves (the runtime
-    /// does not depend on which concrete type parameters exist).
+    /// PEP 695: an optional type-parameter list after a class, function or
+    /// `type` alias name (`class C[T: int]`, `def f[T, *Ts, **P]`).
     fn parse_type_params(&mut self) -> Result<Vec<TypeParam>, String> {
-        let mut names = Vec::new();
+        let mut params: Vec<TypeParam> = Vec::new();
         if !self.at_op("[") {
-            return Ok(names);
+            return Ok(params);
         }
-        let mut kind = TypeParamKind::TypeVar;
         self.advance(); // [
-        let mut depth = 1usize;
-        // A parameter name is the first identifier of each comma-separated item,
-        // after any `*`/`**` prefix; identifiers inside a bound/default (depth > 1,
-        // or after a `:`/`=` in the item) are not parameters.
-        let mut expect_name = true;
-        loop {
-            match self.cur().clone() {
-                Tok::Op(o) if o == "[" => {
-                    depth += 1;
-                    expect_name = false;
-                }
-                Tok::Op(o) if o == "]" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.advance();
-                        return Ok(names);
-                    }
-                }
-                Tok::Op(o) if depth == 1 && o == "," => {
-                    expect_name = true;
-                    kind = TypeParamKind::TypeVar;
-                }
-                Tok::Op(o) if depth == 1 && expect_name && o == "*" => {
-                    kind = TypeParamKind::TypeVarTuple;
-                }
-                Tok::Op(o) if depth == 1 && expect_name && o == "**" => {
-                    kind = TypeParamKind::ParamSpec;
-                }
-                Tok::Op(_) if depth == 1 => expect_name = false, // `:` / `=`
-                Tok::Name(name) | Tok::Ident(name) if depth == 1 && expect_name => {
-                    names.push(TypeParam { name, kind });
-                    expect_name = false;
-                }
-                Tok::Eof => return Err("SyntaxError: unterminated type-parameter list".to_string()),
-                _ => {}
-            }
-            self.advance();
+        if self.at_op("]") {
+            let (line, offset, ..) = self.token_span(self.pos, self.pos);
+            let at = i64::from(offset);
+            return Err(at_pos(
+                "SyntaxError: Type parameter list cannot be empty",
+                line,
+                at,
+                line,
+                at,
+            ));
         }
+        let level = self.level + 1;
+        loop {
+            let start = self.pos;
+            let kind = if self.eat_op("*") {
+                TypeParamKind::TypeVarTuple
+            } else if self.eat_op("**") {
+                TypeParamKind::ParamSpec
+            } else {
+                TypeParamKind::TypeVar
+            };
+            let name = self.expect_name()?;
+            let mut bound = None;
+            if self.at_op(":") {
+                let colon = self.pos;
+                self.advance();
+                let e = self.under(level, Self::parse_expr)?;
+                let what = match kind {
+                    TypeParamKind::TypeVar => None,
+                    TypeParamKind::TypeVarTuple => Some("TypeVarTuple"),
+                    TypeParamKind::ParamSpec => Some("ParamSpec"),
+                };
+                if let Some(what) = what {
+                    let which = match e.unspanned() {
+                        Expr::Tuple(_) => "constraints",
+                        _ => "bound",
+                    };
+                    let msg = format!("cannot use {which} with {what}");
+                    return Err(self.err_span(&msg, colon, self.pos - 1));
+                }
+                bound = Some(e);
+            }
+            let default = if !self.eat_op("=") {
+                None
+            } else if kind == TypeParamKind::TypeVarTuple && self.eat_op("*") {
+                // `*Ts = *tuple[int]`: the one value the star unpacks to.
+                let inner = self.under(level, Self::parse_expr)?;
+                Some(sole_unpacked(inner))
+            } else {
+                Some(self.under(level, Self::parse_expr)?)
+            };
+            if params.iter().any(|p| p.name == name) {
+                self.note_symtable_error(
+                    &format!("duplicate type parameter '{name}'"),
+                    start,
+                    self.pos - 1,
+                );
+            }
+            if default.is_none() && params.iter().any(|p| p.default.is_some()) {
+                self.note_compile_error(
+                    &format!("non-default type parameter '{name}' follows default type parameter"),
+                    start,
+                    self.pos - 1,
+                );
+            }
+            params.push(TypeParam {
+                name,
+                kind,
+                bound,
+                default,
+            });
+            if !self.eat_op(",") || self.at_op("]") {
+                break;
+            }
+        }
+        self.expect_op("]")?;
+        Ok(params)
     }
 
-    /// Emit `T = object` bindings for PEP 695 type parameters into `out`, ahead of
-    /// the class/def they precede, so eagerly-evaluated annotations that reference
-    /// them resolve. See [`parse_type_params`].
-    fn bind_type_params(&self, out: &mut Vec<Stmt>, params: &[TypeParam], line: u32) {
-        for p in params {
-            out.push(Stmt::new(
-                StmtKind::Assign {
-                    targets: vec![Expr::Name(p.name.clone())],
-                    value: Expr::Name("object".to_string()),
-                },
-                line,
-            ));
+    /// What a failed optional part starting at token `at` is reported as when a
+    /// forced token follows it: pegen has gone back to `at` and demands `msg`
+    /// there. An error one of its `invalid_*` rules named stands.
+    fn forced_at(&self, err: String, msg: &str, at: usize) -> String {
+        match err.split(SYNTAX_FIELD).next() {
+            Some("SyntaxError: invalid syntax") => self.err_span(msg, at, at),
+            _ => err,
         }
     }
 
@@ -2445,15 +2526,24 @@ impl Parser {
         let rule = self.level;
         self.advance(); // def
         let name = self.expect_name()?;
-        let type_params = self.parse_type_params()?; // PEP 695 `def f[T](...)`
-        self.bind_type_params(out, &type_params, line);
-        self.expect_op("(")?;
+        // The `(` is a forced token (`&&'('`): an optional type-parameter list
+        // (PEP 695 `def f[T](...)`) that does not parse leaves the `[` in its place.
+        let brackets = self.pos;
+        let type_params = self
+            .parse_type_params()
+            .map_err(|e| self.forced_at(e, "expected '('", brackets))?;
+        if !self.eat_op("(") {
+            return Err(self.err_here("expected '('"));
+        }
         let mut params = self.parse_params(")")?;
         self.expect_op(")")?;
+        let arrow = self.pos;
         if self.eat_op("->") {
             // Return annotation, recorded as `"return"`: an `expression` under
-            // the `['->' expression]` group.
-            let ret = self.under(rule + 1, Self::parse_expr)?;
+            // the `['->' expression]` group. The `:` is forced likewise.
+            let ret = self
+                .under(rule + 1, Self::parse_expr)
+                .map_err(|e| self.forced_at(e, "expected ':'", arrow))?;
             params.annotations.push(("return".to_string(), ret));
         }
         let body = self.parse_scope_body("function definition", line, true)?;
@@ -2461,6 +2551,7 @@ impl Parser {
         out.push(Stmt::new(
             StmtKind::FuncDef {
                 name,
+                type_params,
                 params,
                 body,
                 decorators,
@@ -2545,11 +2636,7 @@ impl Parser {
                         self.advance();
                         // PEP 646: `*args: *Ts` annotates with `(*Ts,)[0]`.
                         let ann = if self.eat_op("*") {
-                            let inner = self.under(annotation_level, Self::parse_expr)?;
-                            Expr::Subscript(
-                                Box::new(Expr::Tuple(vec![Expr::Starred(Box::new(inner))])),
-                                Box::new(Expr::Int(0)),
-                            )
+                            sole_unpacked(self.under(annotation_level, Self::parse_expr)?)
                         } else {
                             self.under(annotation_level, Self::parse_expr)?
                         };
@@ -2584,7 +2671,11 @@ impl Parser {
                 let ann = self.under(annotation_level, Self::parse_expr)?;
                 p.annotations.push((name.clone(), ann));
             }
+            let equals = self.pos;
             let default = if self.eat_op("=") {
+                if close == ")" && (self.at_op(")") || self.at_op(",")) {
+                    return Err(self.err_span("expected default value expression", equals, equals));
+                }
                 Some(self.under(default_level, Self::parse_expr)?)
             } else {
                 None
@@ -2630,7 +2721,6 @@ impl Parser {
         self.advance(); // class
         let name = self.expect_name()?;
         let type_params = self.parse_type_params()?; // PEP 695 `class C[T](...)`
-        self.bind_type_params(out, &type_params, line);
         let mut bases = Vec::new();
         let mut keywords = Vec::new();
         if self.eat_op("(") {
@@ -2663,9 +2753,10 @@ impl Parser {
                 {
                     order.keyword = true;
                     let start = self.pos;
-                    let kn = self.expect_name()?;
-                    self.expect_op("=")?;
+                    let kn = self.keyword_name()?;
+                    let value_start = self.pos;
                     let value = self.under(level, Self::parse_expr)?;
+                    self.comma_hint(value_start)?;
                     keywords.push(Keyword {
                         name: Some(kn),
                         value,
@@ -2674,7 +2765,9 @@ impl Parser {
                 } else {
                     late_order = late_order.or(order.positional().err());
                     // An argument is an `assignment_expression` or an `expression`.
+                    let start = self.pos;
                     bases.push(self.under(level, Self::parse_namedexpr)?);
+                    self.comma_hint(start)?;
                 }
                 if !self.eat_op(",") {
                     break;
@@ -2688,6 +2781,7 @@ impl Parser {
         out.push(Stmt::new(
             StmtKind::ClassDef {
                 name,
+                type_params,
                 bases,
                 keywords,
                 body,
@@ -2801,23 +2895,7 @@ impl Parser {
         // at whatever follows the body, or — at the end of the input — just
         // past the last line.
         if handlers.is_empty() && !self.at_kw("finally") {
-            const MSG: &str = "expected 'except' or 'finally' block";
-            if matches!(self.cur(), Tok::Eof | Tok::Dedent) {
-                if let Some(nl) = self.toks[..self.pos]
-                    .iter()
-                    .rev()
-                    .find(|t| matches!(t.tok, Tok::Newline))
-                {
-                    return Err(at_pos(
-                        &format!("SyntaxError: {MSG}"),
-                        nl.line,
-                        nl.col as i64 + 1,
-                        nl.line,
-                        -1,
-                    ));
-                }
-            }
-            return Err(self.err_here(MSG));
+            return Err(self.err_at_layout("SyntaxError", "expected 'except' or 'finally' block"));
         }
         let orelse = if self.at_kw("else") {
             let el = self.line();
@@ -2902,9 +2980,7 @@ impl Parser {
         self.expect_op(":")?;
         self.skip_newlines();
         if !matches!(self.cur(), Tok::Indent) {
-            return Err(format!(
-                "IndentationError: expected an indented block after 'match' statement on line {line}"
-            ));
+            return Err(self.missing_block("'match' statement", line));
         }
         self.advance(); // Indent
         let mut cases = Vec::new();
@@ -3956,6 +4032,18 @@ impl Parser {
         }
     }
 
+    /// The `name=` of a keyword argument (`invalid_kwarg` when no value
+    /// follows).
+    fn keyword_name(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        let name = self.expect_name()?;
+        self.expect_op("=")?;
+        if self.at_op(")") || self.at_op(",") {
+            return Err(self.err_span("expected argument value expression", start, self.pos - 1));
+        }
+        Ok(name)
+    }
+
     fn parse_call(&mut self, func: Expr) -> Result<Expr, String> {
         let raw = self.level;
         self.expect_op("(")?;
@@ -4010,8 +4098,7 @@ impl Parser {
                 order.keyword = true;
                 let level = kwarg_level(&mut kwargs, !first);
                 let kw_start = self.pos;
-                let kn = self.expect_name()?;
-                self.expect_op("=")?;
+                let kn = self.keyword_name()?;
                 let start = self.pos;
                 let value = self.under(level, Self::parse_expr)?;
                 self.comma_hint(start)?;

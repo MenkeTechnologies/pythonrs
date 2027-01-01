@@ -10,11 +10,14 @@
 //! sibling in a new group), so the C control flow is followed step for step
 //! rather than re-derived.
 //!
-//! A group is stored as an ordinary `PyObj::Exception` whose `args` are
+//! A builtin group is stored as an ordinary `PyObj::Exception` whose `args` are
 //! `[message, exceptions]` — exactly the constructor arguments, which is what
-//! `BaseException.__repr__` renders. `.message`/`.exceptions` read them back.
+//! `BaseException.__repr__` renders. An instance of a user subclass is a
+//! `PyObj::Instance` holding the same two as members (`excinit::set_member`).
+//! `.message`/`.exceptions` read either back.
 
 use crate::builtins::{exception_isa, is_exception_class};
+use crate::excinit::set_member;
 use crate::host::{self, with_host, PyHost, PyObj};
 use fusevm::Value;
 use std::collections::HashSet;
@@ -52,7 +55,10 @@ pub fn group_parts(h: &PyHost, v: &Value) -> Option<(Value, Vec<Value>)> {
     }
     let args = match h.get(v) {
         Some(PyObj::Exception { args, .. }) => args.clone(),
-        Some(PyObj::Instance(_)) => h.exc_instance_args(v),
+        // `args` is what the class's `__init__` was called with.
+        Some(PyObj::Instance(_)) => {
+            vec![h.exc_member(v, "message")?, h.exc_member(v, "exceptions")?]
+        }
         _ => return None,
     };
     let (msg, excs) = (args.first()?.clone(), args.get(1)?);
@@ -61,6 +67,30 @@ pub fn group_parts(h: &PyHost, v: &Value) -> Option<(Value, Vec<Value>)> {
         _ => return None,
     };
     Some((msg, items))
+}
+
+/// `BaseExceptionGroup.__str__`: the message and how many members there are.
+pub fn group_str(msg: &str, members: usize) -> String {
+    let plural = if members > 1 { "s" } else { "" };
+    format!("{msg} ({members} sub-exception{plural})")
+}
+
+/// What `repr` shows between the parentheses for a group of a user class
+/// (`BaseExceptionGroup_repr`): the message and the exceptions, as a list when
+/// that is what the constructor got. `None` when `v` is not one.
+pub fn instance_repr_args(h: &PyHost, v: &Value) -> Option<Vec<String>> {
+    let (msg, excs) = group_parts(h, v)?;
+    let inner: Vec<String> = excs.iter().map(|e| h.repr_of(e)).collect();
+    let as_list = h
+        .exc_instance_args(v)
+        .get(1)
+        .is_some_and(|a| matches!(h.get(a), Some(PyObj::List(_))));
+    let excs = match inner.as_slice() {
+        _ if as_list => format!("[{}]", inner.join(", ")),
+        [one] => format!("({one},)"),
+        _ => format!("({})", inner.join(", ")),
+    };
+    Some(vec![h.repr_of(&msg), excs])
 }
 
 /// A group's direct sub-exceptions (empty for a non-group).
@@ -113,6 +143,8 @@ pub fn construct(h: &mut PyHost, class: &str, args: &[Value]) -> Result<Value, S
     }
     let items = match h.get(&args[1]) {
         Some(PyObj::List(l)) | Some(PyObj::Tuple(l)) => l.clone(),
+        // Any sequence passes `PySequence_Check`; a string's items then fail.
+        Some(PyObj::Str(s)) => s.chars().map(|c| Value::str(c.to_string())).collect(),
         _ => return Err("TypeError: second argument (exceptions) must be a sequence".to_string()),
     };
     if items.is_empty() {
@@ -140,6 +172,21 @@ pub fn construct(h: &mut PyHost, class: &str, args: &[Value]) -> Result<Value, S
         BASE_GROUP if !nested_base => GROUP,
         other => other,
     };
+    if h.classes.contains_key(class) {
+        if nested_base && exception_isa(class, "Exception", h) {
+            return Err(format!(
+                "TypeError: Cannot nest BaseExceptions in '{}'",
+                h.class_display_name(class)
+            ));
+        }
+        let inst = h.new_instance(class.to_string(), host::NameMap::default());
+        let excs = h.new_tuple(items);
+        let tuple = h.new_tuple(args.to_vec());
+        set_member(h, &inst, "message", message.clone());
+        set_member(h, &inst, "exceptions", excs);
+        set_member(h, &inst, "args", tuple);
+        return Ok(inst);
+    }
     Ok(h.alloc(PyObj::Exception {
         class: cls.to_string(),
         args: args.to_vec(),
@@ -237,28 +284,40 @@ fn check_match(exc: &Value, m: &Matcher) -> Result<bool, String> {
 
 /// CPython's `exceptiongroup_subset`: wrap `excs` in a group derived from
 /// `orig`, carrying `orig`'s chaining metadata. `None` when `excs` is empty.
-fn subset(orig: &Value, excs: Vec<Value>) -> Option<Value> {
+fn subset(orig: &Value, excs: Vec<Value>) -> Result<Option<Value>, String> {
     if excs.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(with_host(|h| derive_from(h, orig, excs)))
+    let derive = with_host(|h| match h.get(orig) {
+        Some(PyObj::Instance(i)) => h.class_lookup(&i.class, "derive").is_some(),
+        _ => false,
+    });
+    let eg = if derive {
+        let list = with_host(|h| h.new_list(excs));
+        let eg = host::call_method(orig, "derive", vec![list], vec![])?;
+        if !with_host(|h| is_group(h, &eg)) {
+            return Err(
+                "TypeError: derive must return an instance of BaseExceptionGroup".to_string(),
+            );
+        }
+        eg
+    } else {
+        with_host(|h| {
+            let msg = group_parts(h, orig)
+                .map(|(m, _)| m)
+                .unwrap_or_else(|| h.new_str(""));
+            let list = h.new_list(excs);
+            construct(h, BASE_GROUP, &[msg, list])
+        })?
+    };
+    with_host(|h| copy_metadata(h, orig, &eg));
+    Ok(Some(eg))
 }
 
-/// `orig.derive(excs)` plus the metadata copy `split` performs: the derived
-/// group carries `orig`'s traceback, `__context__`, `__cause__` and `__notes__`,
+/// The metadata copy `split` performs on a derived group: it carries `orig`'s traceback, `__context__`, `__cause__` and `__notes__`,
 /// and is linked back to `orig`'s split root.
-fn derive_from(h: &mut PyHost, orig: &Value, excs: Vec<Value>) -> Value {
-    let msg = group_parts(h, orig)
-        .map(|(m, _)| m)
-        .unwrap_or_else(|| h.new_str(""));
-    let list = h.new_list(excs);
-    let eg = construct(h, BASE_GROUP, &[msg.clone(), list.clone()]).unwrap_or_else(|_| {
-        h.alloc(PyObj::Exception {
-            class: BASE_GROUP.to_string(),
-            args: vec![msg, list],
-        })
-    });
-    if let (Value::Obj(src), Value::Obj(dst)) = (orig, &eg) {
+fn copy_metadata(h: &mut PyHost, orig: &Value, eg: &Value) {
+    if let (Value::Obj(src), Value::Obj(dst)) = (orig, eg) {
         if let Some(tb) = h.exc_tb.get(src).cloned() {
             h.exc_tb.insert(*dst, tb);
         }
@@ -272,8 +331,7 @@ fn derive_from(h: &mut PyHost, orig: &Value, excs: Vec<Value>) -> Value {
         h.eg_split_root.insert(*dst, root);
     }
     let (cause, context) = h.exc_link(orig);
-    h.set_exc_link(&eg, cause, context);
-    eg
+    h.set_exc_link(eg, cause, context);
 }
 
 /// CPython's `exceptiongroup_split_recursive`, returning `(match, rest)`.
@@ -297,9 +355,9 @@ fn split_recursive(
         rest.extend(rr);
     }
     Ok((
-        subset(exc, matched),
+        subset(exc, matched)?,
         if construct_rest {
-            subset(exc, rest)
+            subset(exc, rest)?
         } else {
             None
         },

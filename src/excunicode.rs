@@ -189,7 +189,7 @@ fn set_attrs(h: &mut PyHost, e: &Value, vals: [Value; 5]) {
         .into_iter()
         .zip(vals)
     {
-        let _ = h.set_attr(e, name, v);
+        crate::excinit::set_member(h, e, name, v);
     }
 }
 

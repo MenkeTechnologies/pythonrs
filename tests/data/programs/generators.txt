@@ -1,0 +1,103 @@
+#== m4_yf
+class S:
+    def __init__(s): s.n=0
+    def __iter__(s): return s
+    def __next__(s): return s.send(None)
+    def send(s,v):
+        s.n+=1
+        if s.n>3: raise StopIteration(('done',v))
+        return (s.n,v)
+    def throw(s,*a): print('throw',a); return 'thrown'
+    def close(s): print('closed')
+def g():
+    r=yield from S(); print('ret',r)
+it=g(); print(next(it), it.send('a'), it.throw(ValueError('q')), it.send('b'))
+try: it.send('c')
+except StopIteration as e: print('end', e.value)
+it=g(); next(it); it.close()
+class NoSend:
+    def __iter__(s): return s
+    def __next__(s): return 1
+def h(): yield from NoSend()
+it=h(); next(it)
+try: it.send(3)
+except AttributeError as e: print(e)
+class SI(StopIteration): pass
+def bad(): yield 1; raise SI('x')
+try: list(bad())
+except RuntimeError as e: print(repr(e))
+class Aw:
+    def __init__(s): s.i=0
+    def __await__(s): return s
+    def __next__(s):
+        s.i+=1
+        if s.i>2: raise StopIteration('val')
+        return s.i
+async def co(): return await Aw()
+c=co(); print(c.send(None), c.send(None))
+try: c.send(None)
+except StopIteration as e: print(e.value)
+#-- expected
+throw (ValueError('q'),)
+(1, None) (2, 'a') thrown (3, 'b')
+ret ('done', 'c')
+end None
+closed
+'NoSend' object has no attribute 'send'
+RuntimeError('generator raised StopIteration')
+1 2
+val
+--err--
+rc=0
+#== m6_gen
+def g():
+    try:
+        x = yield 1
+        print('got', x)
+        try: yield 2
+        except ValueError as e: print('caught', e); yield 3
+    finally: print('fin')
+it=g(); print(next(it), it.send('hi'), it.throw(ValueError('v')))
+it.close()
+try: next(it)
+except StopIteration as e: print('stop', e.value)
+def r(): yield from [1,2]; return 5
+def s(): v=yield from r(); yield v
+print(list(s()))
+it=g()
+try: it.send(1)
+except TypeError as e: print(e)
+def e(): yield; 
+it=e(); next(it)
+try: it.throw(KeyError('k'))
+except KeyError as x: print(repr(x), x.__traceback__.tb_lineno)
+def ign():
+    try: yield 1
+    except GeneratorExit: yield 2
+it=ign(); next(it)
+try: it.close()
+except RuntimeError as x: print(x)
+def rec(): yield next(me)
+me=rec()
+try: next(me)
+except ValueError as x: print(x)
+g2=(i*i for i in range(4)); print(sum(g2), g2.gi_frame, g2.gi_running)
+def clo():
+    try: yield 1
+    except GeneratorExit: return 7
+it=clo(); next(it); print(it.close())
+#-- expected
+got hi
+caught v
+1 2 3
+fin
+stop None
+[1, 2, 5]
+can't send non-None value to a just-started generator
+KeyError('k') 20
+generator ignored GeneratorExit
+generator already executing
+14 None False
+7
+--err--
+rc=0

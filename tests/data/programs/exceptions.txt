@@ -1,0 +1,420 @@
+#== m3_exargs
+class M: pass
+class N:
+    def __init__(self): pass
+class O:
+    def __new__(cls, *a): return object.__new__(cls)
+class P:
+    def __new__(cls, *a): return object.__new__(cls, *a)
+class Q:
+    def __init__(self, *a): super().__init__(*a)
+class R(M): pass
+class S(Exception): pass
+class T(int): pass
+class Ab:
+    __slots__=('x',)
+class Meta(type): pass
+class U(metaclass=Meta): pass
+for c in (M,N,O,P,Q,R,S,Ab,U,object):
+    for a,k in [((1,),{}),((),{'x':1}),((1,2,3),{}),((),{})]:
+        try: print(c.__name__, a, k, type(c(*a,**k)).__name__)
+        except Exception as e: print(c.__name__, a, k, type(e).__name__, e)
+#-- expected
+M (1,) {} TypeError M() takes no arguments
+M () {'x': 1} TypeError M() takes no arguments
+M (1, 2, 3) {} TypeError M() takes no arguments
+M () {} M
+N (1,) {} TypeError N.__init__() takes 1 positional argument but 2 were given
+N () {'x': 1} TypeError N.__init__() got an unexpected keyword argument 'x'
+N (1, 2, 3) {} TypeError N.__init__() takes 1 positional argument but 4 were given
+N () {} N
+O (1,) {} O
+O () {'x': 1} TypeError O.__new__() got an unexpected keyword argument 'x'
+O (1, 2, 3) {} O
+O () {} O
+P (1,) {} TypeError object.__new__() takes exactly one argument (the type to instantiate)
+P () {'x': 1} TypeError P.__new__() got an unexpected keyword argument 'x'
+P (1, 2, 3) {} TypeError object.__new__() takes exactly one argument (the type to instantiate)
+P () {} P
+Q (1,) {} TypeError object.__init__() takes exactly one argument (the instance to initialize)
+Q () {'x': 1} TypeError Q.__init__() got an unexpected keyword argument 'x'
+Q (1, 2, 3) {} TypeError object.__init__() takes exactly one argument (the instance to initialize)
+Q () {} Q
+R (1,) {} TypeError R() takes no arguments
+R () {'x': 1} TypeError R() takes no arguments
+R (1, 2, 3) {} TypeError R() takes no arguments
+R () {} R
+S (1,) {} S
+S () {'x': 1} TypeError S() takes no keyword arguments
+S (1, 2, 3) {} S
+S () {} S
+Ab (1,) {} TypeError Ab() takes no arguments
+Ab () {'x': 1} TypeError Ab() takes no arguments
+Ab (1, 2, 3) {} TypeError Ab() takes no arguments
+Ab () {} Ab
+U (1,) {} TypeError U() takes no arguments
+U () {'x': 1} TypeError U() takes no arguments
+U (1, 2, 3) {} TypeError U() takes no arguments
+U () {} U
+object (1,) {} TypeError object() takes no arguments
+object () {'x': 1} TypeError object() takes no arguments
+object (1, 2, 3) {} TypeError object() takes no arguments
+object () {} object
+--err--
+rc=0
+#== m3_exdirect
+class M: pass
+M(1)
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/m3_exdirect.py", line 2, in <module>
+    M(1)
+    ~^^^
+TypeError: M() takes no arguments
+rc=1
+#== m3_exkw
+class M: pass
+def g(): return M(x=1)
+g()
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/m3_exkw.py", line 3, in <module>
+    g()
+    ~^^
+  File "DIR/m3_exkw.py", line 2, in g
+    def g(): return M(x=1)
+                    ~^^^^^
+TypeError: M() takes no arguments
+rc=1
+#== m4_exkw
+class S(NameError): pass
+class A(AttributeError): pass
+class I(ImportError): pass
+class I2(ModuleNotFoundError): pass
+class O(OSError): pass
+class E(Exception): pass
+class Sy(SyntaxError): pass
+class G(ExceptionGroup): pass
+class K(KeyError): pass
+class K2(Exception):
+    def __init__(self, *a, **k): super().__init__(*a, **k)
+class K3(Exception):
+    def __init__(self, *a, code=0): super().__init__(*a); self.code=code
+class K4(AttributeError):
+    def __init__(self, *a, **k): super().__init__(*a, **k)
+class K5(Exception):
+    def __new__(cls,*a,**k): return super().__new__(cls,*a,**k)
+def t(c,*a,**k):
+    try:
+        e=c(*a,**k); print(c.__name__, e.args, {n:getattr(e,n) for n in ('name','obj','path','name_from','errno','code') if hasattr(e,n)}, vars(e))
+    except Exception as e: print(c.__name__, a, k, type(e).__name__, e)
+for c in (S,A,I,I2,O,E,Sy,G,K,K2,K3,K4,K5,Exception,NameError,AttributeError,ImportError,OSError,KeyError):
+    t(c,'m',name='q'); t(c,'m',obj=1); t(c,'m',path='p'); t(c, zz=1); t(c,'m'); t(c, 'a','b', name='q')
+#-- expected
+S ('m',) {'name': 'q'} {}
+S ('m',) {'obj': 1} TypeError NameError() got an unexpected keyword argument 'obj'
+S ('m',) {'path': 'p'} TypeError NameError() got an unexpected keyword argument 'path'
+S () {'zz': 1} TypeError NameError() got an unexpected keyword argument 'zz'
+S ('m',) {'name': None} {}
+S ('a', 'b') {'name': 'q'} {}
+A ('m',) {'name': 'q', 'obj': None} {}
+A ('m',) {'name': None, 'obj': 1} {}
+A ('m',) {'path': 'p'} TypeError AttributeError() got an unexpected keyword argument 'path'
+A () {'zz': 1} TypeError AttributeError() got an unexpected keyword argument 'zz'
+A ('m',) {'name': None, 'obj': None} {}
+A ('a', 'b') {'name': 'q', 'obj': None} {}
+I ('m',) {'name': 'q', 'path': None, 'name_from': None} {}
+I ('m',) {'obj': 1} TypeError ImportError() got an unexpected keyword argument 'obj'
+I ('m',) {'name': None, 'path': 'p', 'name_from': None} {}
+I () {'zz': 1} TypeError ImportError() got an unexpected keyword argument 'zz'
+I ('m',) {'name': None, 'path': None, 'name_from': None} {}
+I ('a', 'b') {'name': 'q', 'path': None, 'name_from': None} {}
+I2 ('m',) {'name': 'q', 'path': None, 'name_from': None} {}
+I2 ('m',) {'obj': 1} TypeError ImportError() got an unexpected keyword argument 'obj'
+I2 ('m',) {'name': None, 'path': 'p', 'name_from': None} {}
+I2 () {'zz': 1} TypeError ImportError() got an unexpected keyword argument 'zz'
+I2 ('m',) {'name': None, 'path': None, 'name_from': None} {}
+I2 ('a', 'b') {'name': 'q', 'path': None, 'name_from': None} {}
+O ('m',) {'name': 'q'} TypeError O() takes no keyword arguments
+O ('m',) {'obj': 1} TypeError O() takes no keyword arguments
+O ('m',) {'path': 'p'} TypeError O() takes no keyword arguments
+O () {'zz': 1} TypeError O() takes no keyword arguments
+O ('m',) {'errno': None} {}
+O ('a', 'b') {'name': 'q'} TypeError O() takes no keyword arguments
+E ('m',) {'name': 'q'} TypeError E() takes no keyword arguments
+E ('m',) {'obj': 1} TypeError E() takes no keyword arguments
+E ('m',) {'path': 'p'} TypeError E() takes no keyword arguments
+E () {'zz': 1} TypeError E() takes no keyword arguments
+E ('m',) {} {}
+E ('a', 'b') {'name': 'q'} TypeError E() takes no keyword arguments
+Sy ('m',) {'name': 'q'} TypeError Sy() takes no keyword arguments
+Sy ('m',) {'obj': 1} TypeError Sy() takes no keyword arguments
+Sy ('m',) {'path': 'p'} TypeError Sy() takes no keyword arguments
+Sy () {'zz': 1} TypeError Sy() takes no keyword arguments
+Sy ('m',) {} {}
+Sy ('a', 'b') {'name': 'q'} TypeError Sy() takes no keyword arguments
+G ('m',) {'name': 'q'} TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+G ('m',) {'obj': 1} TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+G ('m',) {'path': 'p'} TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+G () {'zz': 1} TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (0 given)
+G ('m',) {} TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+G ('a', 'b') {'name': 'q'} ValueError Item 0 of second argument (exceptions) is not an exception
+K ('m',) {'name': 'q'} TypeError K() takes no keyword arguments
+K ('m',) {'obj': 1} TypeError K() takes no keyword arguments
+K ('m',) {'path': 'p'} TypeError K() takes no keyword arguments
+K () {'zz': 1} TypeError K() takes no keyword arguments
+K ('m',) {} {}
+K ('a', 'b') {'name': 'q'} TypeError K() takes no keyword arguments
+K2 ('m',) {'name': 'q'} TypeError K2() takes no keyword arguments
+K2 ('m',) {'obj': 1} TypeError K2() takes no keyword arguments
+K2 ('m',) {'path': 'p'} TypeError K2() takes no keyword arguments
+K2 () {'zz': 1} TypeError K2() takes no keyword arguments
+K2 ('m',) {} {}
+K2 ('a', 'b') {'name': 'q'} TypeError K2() takes no keyword arguments
+K3 ('m',) {'name': 'q'} TypeError K3.__init__() got an unexpected keyword argument 'name'
+K3 ('m',) {'obj': 1} TypeError K3.__init__() got an unexpected keyword argument 'obj'
+K3 ('m',) {'path': 'p'} TypeError K3.__init__() got an unexpected keyword argument 'path'
+K3 () {'zz': 1} TypeError K3.__init__() got an unexpected keyword argument 'zz'
+K3 ('m',) {'code': 0} {'code': 0}
+K3 ('a', 'b') {'name': 'q'} TypeError K3.__init__() got an unexpected keyword argument 'name'
+K4 ('m',) {'name': 'q', 'obj': None} {}
+K4 ('m',) {'name': None, 'obj': 1} {}
+K4 ('m',) {'path': 'p'} TypeError AttributeError() got an unexpected keyword argument 'path'
+K4 () {'zz': 1} TypeError AttributeError() got an unexpected keyword argument 'zz'
+K4 ('m',) {'name': None, 'obj': None} {}
+K4 ('a', 'b') {'name': 'q', 'obj': None} {}
+K5 ('m',) {'name': 'q'} TypeError K5() takes no keyword arguments
+K5 ('m',) {'obj': 1} TypeError K5() takes no keyword arguments
+K5 ('m',) {'path': 'p'} TypeError K5() takes no keyword arguments
+K5 () {'zz': 1} TypeError K5() takes no keyword arguments
+K5 ('m',) {} {}
+K5 ('a', 'b') {'name': 'q'} TypeError K5() takes no keyword arguments
+Exception ('m',) {'name': 'q'} TypeError Exception() takes no keyword arguments
+Exception ('m',) {'obj': 1} TypeError Exception() takes no keyword arguments
+Exception ('m',) {'path': 'p'} TypeError Exception() takes no keyword arguments
+Exception () {'zz': 1} TypeError Exception() takes no keyword arguments
+Exception ('m',) {} {}
+Exception ('a', 'b') {'name': 'q'} TypeError Exception() takes no keyword arguments
+NameError ('m',) {'name': 'q'} {}
+NameError ('m',) {'obj': 1} TypeError NameError() got an unexpected keyword argument 'obj'
+NameError ('m',) {'path': 'p'} TypeError NameError() got an unexpected keyword argument 'path'
+NameError () {'zz': 1} TypeError NameError() got an unexpected keyword argument 'zz'
+NameError ('m',) {'name': None} {}
+NameError ('a', 'b') {'name': 'q'} {}
+AttributeError ('m',) {'name': 'q', 'obj': None} {}
+AttributeError ('m',) {'name': None, 'obj': 1} {}
+AttributeError ('m',) {'path': 'p'} TypeError AttributeError() got an unexpected keyword argument 'path'
+AttributeError () {'zz': 1} TypeError AttributeError() got an unexpected keyword argument 'zz'
+AttributeError ('m',) {'name': None, 'obj': None} {}
+AttributeError ('a', 'b') {'name': 'q', 'obj': None} {}
+ImportError ('m',) {'name': 'q', 'path': None, 'name_from': None} {}
+ImportError ('m',) {'obj': 1} TypeError ImportError() got an unexpected keyword argument 'obj'
+ImportError ('m',) {'name': None, 'path': 'p', 'name_from': None} {}
+ImportError () {'zz': 1} TypeError ImportError() got an unexpected keyword argument 'zz'
+ImportError ('m',) {'name': None, 'path': None, 'name_from': None} {}
+ImportError ('a', 'b') {'name': 'q', 'path': None, 'name_from': None} {}
+OSError ('m',) {'name': 'q'} TypeError OSError() takes no keyword arguments
+OSError ('m',) {'obj': 1} TypeError OSError() takes no keyword arguments
+OSError ('m',) {'path': 'p'} TypeError OSError() takes no keyword arguments
+OSError () {'zz': 1} TypeError OSError() takes no keyword arguments
+OSError ('m',) {'errno': None} {}
+OSError ('a', 'b') {'name': 'q'} TypeError OSError() takes no keyword arguments
+KeyError ('m',) {'name': 'q'} TypeError KeyError() takes no keyword arguments
+KeyError ('m',) {'obj': 1} TypeError KeyError() takes no keyword arguments
+KeyError ('m',) {'path': 'p'} TypeError KeyError() takes no keyword arguments
+KeyError () {'zz': 1} TypeError KeyError() takes no keyword arguments
+KeyError ('m',) {} {}
+KeyError ('a', 'b') {'name': 'q'} TypeError KeyError() takes no keyword arguments
+--err--
+rc=0
+#== m4_excsub
+class Sy(SyntaxError): pass
+class Sy2(SyntaxError):
+    def __init__(self, msg, line): super().__init__(msg, ('f', line, 1, 'txt'))
+class U(UnicodeDecodeError): pass
+class SE(SystemExit): pass
+class SE2(SystemExit):
+    def __init__(self, c): super().__init__(c+1)
+class SI(StopIteration): pass
+class SI2(StopIteration):
+    def __init__(self, v): super().__init__(v*2)
+class Ex(Exception):
+    def __init__(self, a): self.a=a
+class Ex2(Exception):
+    def __init__(self, a): Exception.__init__(self, a, 'z'); self.a=a
+class OE(OSError):
+    def __init__(self, a): super().__init__(2, a)
+class NE(NameError):
+    def __init__(self, a): super().__init__(a, name='zz')
+class IE(ImportError):
+    def __init__(self, a): super().__init__(a, name='zz', path='pp')
+e=Sy('m',('f',3,4,'t')); print(e.msg,e.lineno,e.offset,e.text,e.args, str(e))
+e=Sy2('m',9); print(e.msg,e.lineno,e.offset,e.text,e.args, str(e))
+e=U('utf8',b'abc',1,2,'bad'); print(e.start,e.reason,e.args,str(e))
+e=SE(4); print(e.code,e.args)
+e=SE2(4); print(e.code,e.args)
+e=SE(); print(e.code,e.args)
+e=SE(1,2); print(e.code,e.args)
+e=SI(4); print(e.value,e.args)
+e=SI2(4); print(e.value,e.args)
+e=Ex(4); print(e.args, repr(e), str(e))
+e=Ex2(4); print(e.args, repr(e), str(e))
+e=OE('b'); print(e.args, repr(e), str(e), e.errno, e.strerror, e.filename)
+e=NE('b'); print(e.args, repr(e), str(e), e.name)
+e=IE('b'); print(e.args, repr(e), str(e), e.name, e.path, e.msg)
+for f in (lambda: Sy('m',(1,)), lambda: U('x'), lambda: Exception.__init__(Ex(1), x=1), lambda: Sy()):
+    try: print(f())
+    except Exception as e: print(type(e).__name__, e)
+def g(): return (yield 1)
+class SI3(StopIteration): pass
+def it():
+    r = yield from X()
+    print('r', r)
+class X:
+    def __iter__(self): return self
+    def __next__(self): raise SI3('val')
+list(it())
+#-- expected
+m 3 4 t ('m', ('f', 3, 4, 't')) m (f, line 3)
+m 9 1 txt ('m', ('f', 9, 1, 'txt')) m (f, line 9)
+1 bad ('utf8', b'abc', 1, 2, 'bad') 'utf8' codec can't decode byte 0x62 in position 1: bad
+4 (4,)
+5 (5,)
+None ()
+(1, 2) (1, 2)
+4 (4,)
+8 (8,)
+(4,) Ex(4) 4
+(4, 'z') Ex2(4, 'z') (4, 'z')
+(2, 'b') OE(2, 'b') [Errno 2] b 2 b None
+('b',) NE('b') b zz
+('b',) IE('b', name='zz', path='pp') b zz pp b
+TypeError function takes at least 4 arguments (1 given)
+TypeError function takes exactly 5 arguments (1 given)
+TypeError Ex() takes no keyword arguments
+None
+r val
+--err--
+rc=0
+#== m4_grpsub
+class G(ExceptionGroup):
+    def derive(self, excs): return G(self.message, excs)
+class H(ExceptionGroup):
+    def __new__(cls, excs, code): 
+        o=super().__new__(cls,'msg',excs); o.code=code; return o
+    def derive(self, excs): return H(excs, self.code)
+g=G('m',[ValueError(1),TypeError(2)]); print(g.message,g.exceptions,g.args,str(g),repr(g))
+h=H([ValueError(1),TypeError(2)],7); print(h.message,h.exceptions,h.args,str(h),repr(h),h.code)
+print(h.split(ValueError), g.subgroup(TypeError))
+for a in (('m',),('m',[1]),('m',[]),(1,[ValueError()]),('m',5),()):
+    for c in (G,ExceptionGroup,BaseExceptionGroup):
+        try: print(c(*a))
+        except Exception as e: print(c.__name__,type(e).__name__, e)
+class B(BaseExceptionGroup): pass
+class E2(ExceptionGroup): pass
+try: print(E2('m',[KeyboardInterrupt()]))
+except Exception as e: print(type(e).__name__, e)
+try: raise H([ValueError(1),TypeError(2)],7)
+except* ValueError as e: print('ve', e.exceptions)
+except* TypeError as e: print('te', e.exceptions, type(e).__name__)
+#-- expected
+m (ValueError(1), TypeError(2)) ('m', [ValueError(1), TypeError(2)]) m (2 sub-exceptions) G('m', [ValueError(1), TypeError(2)])
+msg (ValueError(1), TypeError(2)) ([ValueError(1), TypeError(2)], 7) msg (2 sub-exceptions) H('msg', (ValueError(1), TypeError(2))) 7
+(H('msg', (ValueError(1),)), H('msg', (TypeError(2),))) m (1 sub-exception)
+G TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+ExceptionGroup TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+BaseExceptionGroup TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (1 given)
+G ValueError Item 0 of second argument (exceptions) is not an exception
+ExceptionGroup ValueError Item 0 of second argument (exceptions) is not an exception
+BaseExceptionGroup ValueError Item 0 of second argument (exceptions) is not an exception
+G ValueError second argument (exceptions) must be a non-empty sequence
+ExceptionGroup ValueError second argument (exceptions) must be a non-empty sequence
+BaseExceptionGroup ValueError second argument (exceptions) must be a non-empty sequence
+G TypeError BaseExceptionGroup.__new__() argument 1 must be str, not int
+ExceptionGroup TypeError BaseExceptionGroup.__new__() argument 1 must be str, not int
+BaseExceptionGroup TypeError BaseExceptionGroup.__new__() argument 1 must be str, not int
+G TypeError second argument (exceptions) must be a sequence
+ExceptionGroup TypeError second argument (exceptions) must be a sequence
+BaseExceptionGroup TypeError second argument (exceptions) must be a sequence
+G TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (0 given)
+ExceptionGroup TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (0 given)
+BaseExceptionGroup TypeError BaseExceptionGroup.__new__() takes exactly 2 arguments (0 given)
+TypeError Cannot nest BaseExceptions in 'E2'
+ve (ValueError(1),)
+te (TypeError(2),) H
+--err--
+rc=0
+#== m4_raisecls
+class M(Exception):
+    def __init__(self): super().__init__('default'); self.x=1
+class N(Exception):
+    def __init__(self, a): pass
+class O(Exception):
+    def __new__(cls): o=super().__new__(cls,'n'); return o
+for c in (M,N,O,KeyError,StopIteration):
+    try: raise c
+    except Exception as e: print(type(e).__name__, e, e.args, vars(e))
+try: raise ValueError from M
+except ValueError as e: print(repr(e.__cause__), vars(e.__cause__))
+#-- expected
+M default ('default',) {'x': 1}
+TypeError N.__init__() missing 1 required positional argument: 'a' ("N.__init__() missing 1 required positional argument: 'a'",) {}
+O  () {}
+KeyError  () {}
+StopIteration  () {}
+M('default') {'x': 1}
+--err--
+rc=0
+#== m4_attrs
+class E(Exception):
+    def __init__(self, msg, *, code=None, **extra):
+        super().__init__(msg); self.code=code; self.__dict__.update(extra)
+class F(OSError):
+    def __init__(self, a): self.a=a
+class Fn(OSError):
+    def __new__(cls, *a): return super().__new__(cls, *a)
+    def __init__(self, *a): self.a=a
+class Name(AttributeError): name='cls'
+class Val(StopIteration):
+    value = 5
+e=E('m',code=3,z=2); print(vars(e), e.args)
+e=F(3); print(e.args, e.errno, vars(e), str(e))
+e=Fn(2,'s','f'); print(e.args, e.errno, e.filename, str(e))
+e=Name('m', name='k'); print(e.name, vars(e))
+e=Val(9); print(e.value, e.args)
+import pickle, copy
+e=E('m',code=3,z=2); c=copy.copy(e); print(vars(c), c.args)
+#-- expected
+{'code': 3, 'z': 2} ('m',)
+() None {'a': 3} 
+(2, 's') 2 f [Errno 2] s: 'f'
+cls {}
+5 (9,)
+{'code': 3, 'z': 2} ('m',)
+--err--
+rc=0
+#== m4_unnew
+class K(Exception):
+    def __new__(cls, *a): o=super().__new__(cls); o.t=a; return o
+class L(Exception):
+    def __new__(cls, *a): return super().__new__(cls, 'x', 'y')
+class J(Exception):
+    def __new__(cls, *a): return Exception.__new__(cls, 'x', 'y')
+    def __init__(self, *a): pass
+for c in (K,L,J): e=c(1,2); print(e.args, vars(e))
+e=ValueError(1); e.__init__(2,3); print(e.args); ValueError.__init__(e,4); print(e.args)
+e=SystemExit(1); e.__init__(2,3); print(e.args, e.code); e.__init__(); print(e.args, e.code)
+e=Exception.__new__(KeyError, 5); print(repr(e))
+#-- expected
+(1, 2) {'t': (1, 2)}
+(1, 2) {}
+('x', 'y') {}
+(2, 3)
+(4,)
+(2, 3) (2, 3)
+() (2, 3)
+KeyError(5)
+--err--
+rc=0

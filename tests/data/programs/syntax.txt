@@ -1,0 +1,332 @@
+#== tps_s0
+def f():
+#-- expected
+--err--
+  File "DIR/tps_s0.py", line 1
+    def f():
+IndentationError: expected an indented block after function definition on line 1
+rc=1
+#== tps_s1
+def f():
+
+
+
+#-- expected
+--err--
+  File "DIR/tps_s1.py", line 4
+    
+IndentationError: expected an indented block after function definition on line 1
+rc=1
+#== tps_s2
+def f():
+# c
+#-- expected
+--err--
+  File "DIR/tps_s2.py", line 2
+    # c
+IndentationError: expected an indented block after function definition on line 1
+rc=1
+#== tps_s3
+def f():
+  # c
+
+
+#-- expected
+--err--
+  File "DIR/tps_s3.py", line 4
+    
+IndentationError: expected an indented block after function definition on line 1
+rc=1
+#== tps_s4
+if x:
+#-- expected
+--err--
+  File "DIR/tps_s4.py", line 1
+    if x:
+IndentationError: expected an indented block after 'if' statement on line 1
+rc=1
+#== tps_s5
+class A:
+  def f(self):
+#-- expected
+--err--
+  File "DIR/tps_s5.py", line 2
+    def f(self):
+IndentationError: expected an indented block after function definition on line 2
+rc=1
+#== tps_s6
+for x in y:
+
+#-- expected
+--err--
+  File "DIR/tps_s6.py", line 2
+    
+IndentationError: expected an indented block after 'for' statement on line 1
+rc=1
+#== tps_s7
+try:
+#-- expected
+--err--
+  File "DIR/tps_s7.py", line 1
+    try:
+IndentationError: expected an indented block after 'try' statement on line 1
+rc=1
+#== tps_s8
+try:
+  pass
+#-- expected
+--err--
+  File "DIR/tps_s8.py", line 2
+    pass
+SyntaxError: expected 'except' or 'finally' block
+rc=1
+#== tps_s9
+if x:
+  pass
+else:
+#-- expected
+--err--
+  File "DIR/tps_s9.py", line 3
+    else:
+IndentationError: expected an indented block after 'else' statement on line 3
+rc=1
+#== tps_s11
+class C[1]: pass
+#-- expected
+--err--
+  File "DIR/tps_s11.py", line 1
+    class C[1]: pass
+            ^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s12
+class C[T: int=]: pass
+#-- expected
+--err--
+  File "DIR/tps_s12.py", line 1
+    class C[T: int=]: pass
+                   ^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s13
+class C[T int]: pass
+#-- expected
+--err--
+  File "DIR/tps_s13.py", line 1
+    class C[T int]: pass
+              ^^^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s19
+def f
+#-- expected
+--err--
+  File "DIR/tps_s19.py", line 1
+    def f
+         ^
+SyntaxError: expected '('
+rc=1
+#== tps_s20
+def f x
+#-- expected
+--err--
+  File "DIR/tps_s20.py", line 1
+    def f x
+          ^
+SyntaxError: expected '('
+rc=1
+#== tps_s21
+def f[T] x
+#-- expected
+--err--
+  File "DIR/tps_s21.py", line 1
+    def f[T] x
+             ^
+SyntaxError: expected '('
+rc=1
+#== tps_s22
+def f[T]
+#-- expected
+--err--
+  File "DIR/tps_s22.py", line 1
+    def f[T]
+            ^
+SyntaxError: expected '('
+rc=1
+#== tps_s24
+type X[1] = int
+#-- expected
+--err--
+  File "DIR/tps_s24.py", line 1
+    type X[1] = int
+           ^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s25
+type X[T: ] = int
+#-- expected
+--err--
+  File "DIR/tps_s25.py", line 1
+    type X[T: ] = int
+              ^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s34
+type X Y = 3
+#-- expected
+--err--
+  File "DIR/tps_s34.py", line 1
+    type X Y = 3
+           ^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s37
+def f[T](x) -> : pass
+#-- expected
+--err--
+  File "DIR/tps_s37.py", line 1
+    def f[T](x) -> : pass
+                ^^
+SyntaxError: expected ':'
+rc=1
+#== tps_s39
+def f[T = int, *Ts](): pass
+#-- expected
+--err--
+  File "DIR/tps_s39.py", line 1
+    def f[T = int, *Ts](): pass
+                   ^^^
+SyntaxError: non-default type parameter 'Ts' follows default type parameter
+rc=1
+#== tps_s40
+def f[T,,U](): pass
+#-- expected
+--err--
+  File "DIR/tps_s40.py", line 1
+    def f[T,,U](): pass
+         ^
+SyntaxError: expected '('
+rc=1
+#== tps_s41
+def f[,](): pass
+#-- expected
+--err--
+  File "DIR/tps_s41.py", line 1
+    def f[,](): pass
+         ^
+SyntaxError: expected '('
+rc=1
+#== tps_s43
+def f(x=): pass
+#-- expected
+--err--
+  File "DIR/tps_s43.py", line 1
+    def f(x=): pass
+           ^
+SyntaxError: expected default value expression
+rc=1
+#== tps_s46
+class C(a b): pass
+#-- expected
+--err--
+  File "DIR/tps_s46.py", line 1
+    class C(a b): pass
+            ^^^
+SyntaxError: invalid syntax. Perhaps you forgot a comma?
+rc=1
+#== tps_s48
+@x
+x = 1
+#-- expected
+--err--
+  File "DIR/tps_s48.py", line 2
+    x = 1
+    ^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s49
+@x y
+def f(): pass
+#-- expected
+--err--
+  File "DIR/tps_s49.py", line 1
+    @x y
+       ^
+SyntaxError: invalid syntax
+rc=1
+#== tps_s52
+nope
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tps_s52.py", line 1, in <module>
+    nope
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1
+#== tps_s53
+@nope
+class C: pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tps_s53.py", line 1, in <module>
+    @nope
+     ^^^^
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1
+#== tps_s54
+def f(): return nope
+f()
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tps_s54.py", line 2, in <module>
+    f()
+    ~^^
+  File "DIR/tps_s54.py", line 1, in f
+    def f(): return nope
+                    ^^^^
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1
+#== tps_s55
+print(nope)
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tps_s55.py", line 1, in <module>
+    print(nope)
+          ^^^^
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1
+#== tps_s56
+@nope.x
+def f(): pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tps_s56.py", line 1, in <module>
+    @nope.x
+     ^^^^
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1
+#== tps_s57
+[nope]
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tps_s57.py", line 1, in <module>
+    [nope]
+     ^^^^
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1
+#== tps_s58
+@nope()
+def f(): pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tps_s58.py", line 1, in <module>
+    @nope()
+     ^^^^
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1

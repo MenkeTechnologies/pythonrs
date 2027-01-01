@@ -52,6 +52,135 @@ impl Block {
     }
 }
 
+/// A block whose own expressions may not suspend or bind a name
+/// (`symtable_raise_if_annotation_block`).
+struct LazyScope {
+    /// Completes `yield expression cannot be used within …`.
+    within: String,
+    /// Completes `assignment expression within a comprehension cannot be used
+    /// …`; `None` where CPython accepts one.
+    comprehension: Option<&'static str>,
+}
+
+impl LazyScope {
+    fn annotation() -> LazyScope {
+        LazyScope {
+            within: "an annotation".into(),
+            comprehension: None,
+        }
+    }
+
+    fn type_alias() -> LazyScope {
+        LazyScope {
+            within: "a type alias".into(),
+            comprehension: Some("in a type alias"),
+        }
+    }
+
+    /// `part` of a type parameter of kind `kind`.
+    fn type_variable(kind: TypeParamKind, part: &str) -> LazyScope {
+        let kind = match kind {
+            TypeParamKind::TypeVar => "TypeVar",
+            TypeParamKind::TypeVarTuple => "TypeVarTuple",
+            TypeParamKind::ParamSpec => "ParamSpec",
+        };
+        LazyScope {
+            within: format!("a {kind} {part}"),
+            comprehension: Some("in a TypeVar bound"),
+        }
+    }
+
+    /// The bases and keywords of a generic class.
+    fn generic() -> LazyScope {
+        LazyScope {
+            within: "the definition of a generic".into(),
+            comprehension: Some("within the definition of a generic"),
+        }
+    }
+
+    /// Refuse what this block's expression `e` may not hold, in source order.
+    /// `comp` is whether `e` stands in a comprehension of it, past the first
+    /// iterable.
+    fn check(&self, e: &Expr, comp: bool) -> Result<(), String> {
+        crate::stack::enter_compile()?;
+        let refused = match e.unspanned() {
+            Expr::NamedExpr(target, _) if comp => {
+                if let Some(place) = self.comprehension {
+                    let msg = format!(
+                        "assignment expression within a comprehension cannot be used {place}"
+                    );
+                    return Err(span_error(&msg, target.span()));
+                }
+                None
+            }
+            Expr::NamedExpr(..) => Some("named"),
+            Expr::Yield(_) | Expr::YieldFrom(_) if !comp => Some("yield"),
+            Expr::Await(_) if !comp => Some("await"),
+            // The body is a function of its own.
+            Expr::Lambda { params, .. } => {
+                let defaults = params.defaults.iter();
+                return defaults
+                    .chain(params.kwonly_defaults.iter().flatten())
+                    .try_for_each(|d| self.check(d, comp));
+            }
+            inner @ (Expr::ListComp(..)
+            | Expr::SetComp(..)
+            | Expr::GenExp(..)
+            | Expr::DictComp(..)) => {
+                let (elts, comps) = comprehension_parts(inner);
+                // Only an async generator expression needs no enclosing coroutine.
+                if !comp && !matches!(inner, Expr::GenExp(..)) && is_async_comprehension(inner) {
+                    return Err(span_error(
+                        "asynchronous comprehension outside of an asynchronous function",
+                        e.span(),
+                    ));
+                }
+                for (i, c) in comps.iter().enumerate() {
+                    self.check(&c.iter, comp || i > 0)?;
+                    c.ifs.iter().try_for_each(|cond| self.check(cond, true))?;
+                }
+                elts.into_iter().try_for_each(|e| self.check(e, true))?;
+                return no_yield_in_comprehension(inner);
+            }
+            _ => None,
+        };
+        if let Some(what) = refused {
+            let msg = format!("{what} expression cannot be used within {}", self.within);
+            return Err(span_error(&msg, e.span()));
+        }
+        crate::compiler::expr_children(e.unspanned())
+            .into_iter()
+            .try_for_each(|c| self.check(c, comp))
+    }
+}
+
+/// A symbol-table `SyntaxError` over the expression at `sp`.
+fn span_error(msg: &str, sp: Span) -> String {
+    let msg = format!("SyntaxError: {msg}");
+    if !sp.is_some() {
+        return msg;
+    }
+    symtable_error(&msg, (sp.line, sp.start + 1, sp.end_line, sp.end + 1))
+}
+
+/// Check the bounds and defaults of a type-parameter list.
+fn type_params(params: &[TypeParam]) -> Result<(), String> {
+    for p in params {
+        match p.bound.as_ref().map(|b| (b, b.unspanned())) {
+            Some((_, Expr::Tuple(constraints))) => {
+                let scope = LazyScope::type_variable(p.kind, "constraint");
+                constraints.iter().try_for_each(|c| scope.check(c, false))?;
+            }
+            Some((bound, _)) => LazyScope::type_variable(p.kind, "bound").check(bound, false)?,
+            None => {}
+        }
+        if let Some(default) = &p.default {
+            LazyScope::type_variable(p.kind, "default").check(default, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// Run the checks over a module. The first declaration error in source order
 /// wins; failing that, the first `global`/`nonlocal` conflict in the order the
 /// analysis pass visits blocks (a block before the blocks nested in it).
@@ -203,7 +332,15 @@ impl Table {
         match &s.kind {
             StmtKind::Expr(e) => self.expr(e, b)?,
             // The value is a scope of its own, evaluated lazily.
-            StmtKind::TypeAlias { name, .. } => b.add(name, LOCAL),
+            StmtKind::TypeAlias {
+                name,
+                params,
+                value,
+            } => {
+                b.add(name, LOCAL);
+                type_params(params)?;
+                LazyScope::type_alias().check(value, false)?;
+            }
             StmtKind::Assign { targets, value } => {
                 for t in targets {
                     self.store(t, b)?;
@@ -214,7 +351,11 @@ impl Table {
                 self.store(target, b)?;
                 self.expr(value, b)?;
             }
-            StmtKind::AnnAssign { target, value, .. } => {
+            StmtKind::AnnAssign {
+                target,
+                annotation,
+                value,
+            } => {
                 match target.unspanned() {
                     Expr::Name(n) => {
                         let flag = if value.is_some() {
@@ -226,6 +367,7 @@ impl Table {
                     }
                     _ => self.store(target, b)?,
                 }
+                LazyScope::annotation().check(annotation, false)?;
                 if let Some(v) = value {
                     self.expr(v, b)?;
                 }
@@ -258,6 +400,7 @@ impl Table {
             }
             StmtKind::FuncDef {
                 name,
+                type_params: type_parameters,
                 params,
                 body,
                 decorators,
@@ -267,25 +410,33 @@ impl Table {
                     self.expr(d, b)?;
                 }
                 self.defaults(params, b)?;
+                type_params(type_parameters)?;
+                for (_, annotation) in &params.annotations {
+                    LazyScope::annotation().check(annotation, false)?;
+                }
                 b.add(name, LOCAL);
                 let names = param_names(params);
                 self.nested(&names, body)?;
             }
             StmtKind::ClassDef {
                 name,
+                type_params: type_parameters,
                 bases,
                 keywords,
                 body,
                 decorators,
+                ..
             } => {
                 for d in decorators {
                     self.expr(d, b)?;
                 }
-                for e in bases {
-                    self.expr(e, b)?;
-                }
-                for k in keywords {
-                    self.expr(&k.value, b)?;
+                let header = bases.iter().chain(keywords.iter().map(|k| &k.value));
+                if type_parameters.is_empty() {
+                    header.into_iter().try_for_each(|e| self.expr(e, b))?;
+                } else {
+                    type_params(type_parameters)?;
+                    let scope = LazyScope::generic();
+                    header.into_iter().try_for_each(|e| scope.check(e, false))?;
                 }
                 b.add(name, LOCAL);
                 self.nested(&[], body)?;
@@ -345,7 +496,8 @@ impl Table {
             | StmtKind::Pass
             | StmtKind::Break
             | StmtKind::Continue
-            | StmtKind::Import(_) => {}
+            | StmtKind::Import(_)
+            | StmtKind::BindTypeParams { .. } => {}
         }
         Ok(())
     }
@@ -598,6 +750,32 @@ impl Table {
     }
 }
 
+/// Whether the comprehension `e` runs as a coroutine: an `async for` or an
+/// `await` outside its first iterable, which the enclosing block evaluates.
+fn is_async_comprehension(e: &Expr) -> bool {
+    let (elts, comps) = comprehension_parts(e);
+    comps.iter().any(|c| c.is_async)
+        || elts
+            .into_iter()
+            .chain(comps.iter().flat_map(|c| &c.ifs))
+            .chain(comps.iter().skip(1).map(|c| &*c.iter))
+            .any(has_await)
+}
+
+/// Whether `e` awaits in the block it stands in.
+fn has_await(e: &Expr) -> bool {
+    match e.unspanned() {
+        Expr::Await(_) => true,
+        Expr::Lambda { .. } | Expr::GenExp(..) => false,
+        inner @ (Expr::ListComp(..) | Expr::SetComp(..) | Expr::DictComp(..)) => {
+            is_async_comprehension(inner)
+        }
+        other => crate::compiler::expr_children(other)
+            .into_iter()
+            .any(has_await),
+    }
+}
+
 /// The value expressions and the clauses of a comprehension.
 fn comprehension_parts(e: &Expr) -> (Vec<&Expr>, &[Comprehension]) {
     match e {
@@ -637,15 +815,8 @@ fn yield_in(e: &Expr, kind: &str) -> Result<(), String> {
     crate::stack::enter_compile()?;
     match e.unspanned() {
         Expr::Yield(_) | Expr::YieldFrom(_) => {
-            let msg = format!("SyntaxError: 'yield' inside {kind}");
-            let sp = e.span();
-            if !sp.is_some() {
-                return Err(msg);
-            }
-            Err(symtable_error(
-                &msg,
-                (sp.line, sp.start + 1, sp.end_line, sp.end + 1),
-            ))
+            let msg = format!("'yield' inside {kind}");
+            Err(span_error(&msg, e.span()))
         }
         Expr::Lambda { .. } => Ok(()),
         inner

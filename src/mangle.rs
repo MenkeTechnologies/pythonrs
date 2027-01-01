@@ -55,7 +55,7 @@
 
 use crate::ast::{
     Comprehension, ExceptHandler, Expr, FStrPart, Keyword, MatchCase, Params, Pattern, PatternKind,
-    Stmt, StmtKind, WithItem,
+    Stmt, StmtKind, TypeParam, WithItem,
 };
 
 /// CPython `Python/compile.c:_Py_Mangle`. `None` when `name` is not private.
@@ -134,8 +134,13 @@ fn stmt(class: &str, s: &mut Stmt) {
     }
     match &mut s.kind {
         StmtKind::Expr(e) => expr(class, e),
-        StmtKind::TypeAlias { name, value, .. } => {
+        StmtKind::TypeAlias {
+            name,
+            params,
+            value,
+        } => {
             fix(class, name);
+            type_params(class, params);
             expr(class, value);
         }
         StmtKind::Assign { targets, value } => {
@@ -187,12 +192,14 @@ fn stmt(class: &str, s: &mut Stmt) {
         }
         StmtKind::FuncDef {
             name,
+            type_params: tps,
             params,
             body,
             decorators,
             ..
         } => {
             fix(class, name);
+            type_params(class, tps);
             parameters(class, params);
             block(class, body);
             for d in decorators {
@@ -204,6 +211,7 @@ fn stmt(class: &str, s: &mut Stmt) {
         // decorators are evaluated in the outer scope, so they keep the outer.
         StmtKind::ClassDef {
             name,
+            type_params: tps,
             bases,
             keywords,
             body,
@@ -211,6 +219,7 @@ fn stmt(class: &str, s: &mut Stmt) {
         } => {
             let inner = name.clone();
             fix(class, name);
+            type_params(class, tps);
             for b in bases {
                 expr(class, b);
             }
@@ -222,6 +231,7 @@ fn stmt(class: &str, s: &mut Stmt) {
             }
             block(&inner, body);
         }
+        StmtKind::BindTypeParams { params, .. } => type_params(class, params),
         StmtKind::Return(Some(e)) => expr(class, e),
         StmtKind::Return(None) | StmtKind::Pass | StmtKind::Break | StmtKind::Continue => {}
         StmtKind::Delete(xs) => {
@@ -302,6 +312,16 @@ fn stmt(class: &str, s: &mut Stmt) {
                 }
                 block(class, body);
             }
+        }
+    }
+}
+
+/// A type parameter is a local of the scope around its definition.
+fn type_params(class: &str, params: &mut [TypeParam]) {
+    for p in params {
+        fix(class, &mut p.name);
+        for e in p.bound.iter_mut().chain(&mut p.default) {
+            expr(class, e);
         }
     }
 }

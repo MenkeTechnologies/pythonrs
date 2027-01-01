@@ -182,7 +182,11 @@ use std::path::PathBuf;
 /// a new field) and the read walks the environment.
 /// v63: every function whose body has no `try`/`with` is linked, not only the
 /// slot-safe ones.
-const SCHEMA: u64 = 63;
+/// v64: a generic `def`/`class` (PEP 695) compiles to a call of a function that
+/// holds its type parameters, and a `type` alias carries their bounds and
+/// defaults. Decorators are evaluated before what they decorate, and
+/// `BUILD_CLASS` takes `metaclass` among its keywords.
+const SCHEMA: u64 = 64;
 
 /// The shard's INDEX: everything a lookup needs, and nothing it does not.
 ///

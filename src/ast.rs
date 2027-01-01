@@ -348,6 +348,8 @@ pub enum StmtKind {
 
     FuncDef {
         name: String,
+        /// PEP 695 `def f[T](…)`; empty for an ordinary function.
+        type_params: Vec<TypeParam>,
         params: Params,
         body: Vec<Stmt>,
         decorators: Vec<Expr>,
@@ -355,6 +357,8 @@ pub enum StmtKind {
     },
     ClassDef {
         name: String,
+        /// PEP 695 `class C[T]`; empty for an ordinary class.
+        type_params: Vec<TypeParam>,
         bases: Vec<Expr>,
         keywords: Vec<Keyword>,
         body: Vec<Stmt>,
@@ -403,13 +407,32 @@ pub enum StmtKind {
         params: Vec<TypeParam>,
         value: Expr,
     },
+    /// Bind the type parameters of a generic `def` or `class`, and the tuple
+    /// of them as `.type_params`, in the scope that holds them. Synthesized by
+    /// the compiler (`compile_generic`); the parser never produces it.
+    BindTypeParams {
+        params: Vec<TypeParam>,
+        /// A class: also bind `Generic[params]` as `.generic_base`.
+        for_class: bool,
+    },
 }
 
-/// One PEP 695 type parameter: `T`, `*Ts` or `**P`.
+/// One PEP 695 type parameter: `T`, `T: bound`, `*Ts` or `**P`, each with an
+/// optional `= default`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeParam {
     pub name: String,
     pub kind: TypeParamKind,
+    /// The bound, or the constraints when it is a tuple display.
+    pub bound: Option<Expr>,
+    pub default: Option<Expr>,
+}
+
+impl TypeParam {
+    /// The bound and the default: the expressions evaluated lazily.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.bound.iter().chain(&self.default)
+    }
 }
 
 /// Which `typing` object a [`TypeParam`] creates.

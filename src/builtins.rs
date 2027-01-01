@@ -75,6 +75,8 @@ pub fn install(vm: &mut VM) {
     vm.register_builtin(ops::CHECK_BOUND, b_check_bound);
     vm.register_builtin(ops::UNBOUND, |_, _| with_host(|h| h.alloc(PyObj::Unbound)));
     vm.register_builtin(ops::TYPE_ALIAS, b_type_alias);
+    vm.register_builtin(ops::TYPE_PARAMS, b_type_params);
+    vm.register_builtin(ops::GENERIC_BASE, b_generic_base);
     vm.register_builtin(ops::UNPACK, b_unpack);
     vm.register_builtin(ops::BINOP, b_binop);
     vm.register_builtin(ops::INPLACE, b_inplace);
@@ -376,7 +378,7 @@ fn is_attr_err(e: &str) -> bool {
 /// intercepts every access; otherwise the default descriptor-aware lookup runs.
 /// Either way, an `AttributeError` triggers the `__getattr__` fallback if the
 /// class defines one. Accessor bodies run user code, so no host borrow is held.
-fn get_attr_desc(recv: &Value, name: &str) -> Result<Value, String> {
+pub(crate) fn get_attr_desc(recv: &Value, name: &str) -> Result<Value, String> {
     let res = if instance_dunder(recv, "__getattribute__") {
         let nm = with_host(|h| h.new_str(name.to_string()));
         host::call_method(recv, "__getattribute__", vec![nm], vec![])
@@ -455,6 +457,7 @@ pub(crate) fn raw_getattr(recv: &Value, name: &str) -> Result<Value, String> {
         }
         host::AttrGet::Annotations { func } => host::function_annotations(&func),
         host::AttrGet::TypeAliasValue { alias } => host::type_alias_value(&alias),
+        host::AttrGet::TypeParamValue { param, name } => crate::typeparams::evaluate(&param, &name),
         host::AttrGet::Plain => {
             if name == "__self__" {
                 if let Some(r) = builtin_function_self(recv) {
@@ -2364,60 +2367,43 @@ fn b_mkfunc(vm: &mut VM, argc: u8) -> Value {
     })
 }
 
-/// `TYPE_ALIAS [name, evaluate, [param, kind, ...]]` — the PEP 695
-/// `typing.TypeAliasType` for `type name[params] = value`. Each parameter
-/// becomes its `TypeVar` (kind 0), `TypeVarTuple` (1) or `ParamSpec` (2); the
-/// value is left for the first `__value__` read (`host::type_alias_value`).
+/// `TYPE_ALIAS [qualname, evaluate, specs]` — `type name[specs] = value`.
 fn b_type_alias(vm: &mut VM, _: u8) -> Value {
-    let params = vm.pop();
+    let specs = crate::typeparams::parse_specs(&vm.pop());
     let evaluate = vm.pop();
-    let name = sval(&vm.pop());
-    let flat = with_host(|h| match h.get(&params) {
-        Some(PyObj::List(l)) => l.clone(),
-        _ => Vec::new(),
-    });
-    let specs: Vec<(host::TypeVarKind, String)> = flat
-        .chunks(2)
-        .map(|pair| {
-            let kind = match pair[1] {
-                Value::Int(1) => host::TypeVarKind::TypeVarTuple,
-                Value::Int(2) => host::TypeVarKind::ParamSpec,
-                _ => host::TypeVarKind::TypeVar,
-            };
-            (kind, sval(&pair[0]))
-        })
-        .collect();
-    with_host(|h| {
-        let type_params: Vec<Value> = specs
-            .into_iter()
-            .map(|(kind, pname)| h.make_type_var(kind, pname, vec![], vec![]))
-            .collect();
-        let module = h
-            .read_global("__name__")
-            .unwrap_or_else(|| h.new_str("__main__".to_string()));
-        let params = h.new_tuple(type_params);
-        h.alloc(PyObj::TypeAlias {
-            name,
-            module,
-            params,
-            evaluate,
-            value: Value::Undef,
-        })
-    })
+    let qualname = sval(&vm.pop());
+    let r = crate::typeparams::alias(qualname, evaluate, specs);
+    finish(vm, r)
+}
+
+/// `TYPE_PARAMS [specs]` — the tuple of type parameters a generic `def` or
+/// `class` declares.
+fn b_type_params(vm: &mut VM, _: u8) -> Value {
+    let specs = crate::typeparams::parse_specs(&vm.pop());
+    let r = crate::typeparams::create(specs);
+    finish(vm, r)
+}
+
+/// `GENERIC_BASE [type_params]` — the implicit base of `class C[T]`.
+fn b_generic_base(vm: &mut VM, _: u8) -> Value {
+    let params = vm.pop();
+    let r = crate::typeparams::generic_base(&params);
+    finish(vm, r)
 }
 
 /// PEP 560: the class names a `class` statement's base list stands for. A
 /// generic alias (`Generic[T]`, `list[int]`, `Base[int]`) is replaced by its
 /// origin; an object that is not a class but defines `__mro_entries__` (typing's
 /// `NamedTuple` function, an instance) is
-/// replaced by what that returns. Anything else that names no class is dropped
-/// as before.
-fn resolve_mro_entries(bases_val: &Value) -> Result<Vec<String>, String> {
+/// replaced by what that returns. Anything else is no type, and the `Err` of the
+/// inner result: the resolved bases, for [`build_class_from_non_type`].
+fn resolve_mro_entries(bases_val: &Value) -> Result<Result<Vec<String>, Vec<Value>>, String> {
     let items: Vec<Value> = with_host(|h| match h.get(bases_val) {
         Some(PyObj::List(l)) => l.clone(),
         _ => Vec::new(),
     });
     let mut names = Vec::new();
+    let mut resolved = Vec::new();
     for b in items.iter().cloned() {
         let mut cur = b;
         // `Base[int][str]` nests: unwrap to the innermost origin.
@@ -2429,6 +2415,7 @@ fn resolve_mro_entries(bases_val: &Value) -> Result<Vec<String>, String> {
         }
         if let Some(n) = with_host(|h| callable_name(h, &cur)) {
             names.push(n);
+            resolved.push(cur);
             continue;
         }
         let hook = with_host(|h| h.get_attr(&cur, "__mro_entries__").ok());
@@ -2442,9 +2429,47 @@ fn resolve_mro_entries(bases_val: &Value) -> Result<Vec<String>, String> {
                     .filter_map(|e| callable_name(h, e))
                     .collect::<Vec<_>>()
             }));
+            resolved.extend(expanded);
+        } else {
+            resolved.push(cur);
         }
     }
-    Ok(names)
+    let all_types = with_host(|h| resolved.iter().all(|b| is_type_value(h, b)));
+    Ok(if all_types { Ok(names) } else { Err(resolved) })
+}
+
+/// Whether `v` is a type, as far as a class statement's bases go.
+fn is_type_value(h: &host::PyHost, v: &Value) -> bool {
+    match h.get(v) {
+        Some(PyObj::Class(_) | PyObj::NamedTupleType { .. }) => true,
+        Some(PyObj::Builtin(n)) => is_type_object_name(n),
+        #[cfg(feature = "stdlib-ffi")]
+        Some(PyObj::Foreign(_)) => true,
+        _ => false,
+    }
+}
+
+const METACLASS_CONFLICT: &str = "metaclass conflict: the metaclass of a derived class must be a \
+                                  (non-strict) subclass of the metaclasses of all its bases";
+
+/// `class C(5)`: `__build_class__` takes the first base's type for the metaclass
+/// and calls it with the name, the bases and the namespace — `int`, which
+/// refuses them. Bases of unrelated types conflict before the body runs.
+fn build_class_from_non_type(
+    name: &str,
+    bases: Vec<Value>,
+    explicit_meta: bool,
+    body_func: &Value,
+    kwargs: Vec<(String, Value)>,
+) -> Result<Value, String> {
+    let types: Vec<Value> = with_host(|h| bases.iter().map(|b| h.builtin_type_of(b)).collect());
+    let same = types.iter().all(|t| same_object(t, &types[0]));
+    if explicit_meta || !same {
+        return Err(host::type_error(METACLASS_CONFLICT));
+    }
+    let ns = host::class_namespace(name, body_func)?;
+    let (name, bases) = with_host(|h| (h.new_str(name.to_string()), h.new_tuple(bases)));
+    host::invoke(&types[0], vec![name, bases, str_keyed_dict(ns)], kwargs)
 }
 
 fn b_build_class(vm: &mut VM, _: u8) -> Value {
@@ -2452,7 +2477,16 @@ fn b_build_class(vm: &mut VM, _: u8) -> Value {
     let body_func = vm.pop();
     let name = sval(&vm.pop());
     let bases_val = vm.pop();
-    let metaclass = vm.pop();
+    if let Some(a) = check_kw_dup(vm, "__build_class__") {
+        return a;
+    }
+    // The header's keywords without `metaclass`, which drives construction;
+    // the rest reach `__init_subclass__` or the metaclass, in order.
+    let mut class_kwargs = kw_pairs(&kwargs_val);
+    let metaclass = match class_kwargs.iter().position(|(k, _)| k == "metaclass") {
+        Some(i) => class_kwargs.remove(i).1,
+        None => Value::Undef,
+    };
     // A foreign (CPython) base — `class C(enum.Enum)`, `class T(NamedTuple)` —
     // means the class must be built by that base's metaclass; route creation
     // through CPython so members/fields are produced the real way.
@@ -2471,18 +2505,20 @@ fn b_build_class(vm: &mut VM, _: u8) -> Value {
         });
         // The class-header keywords (`total=False` for a `TypedDict`) go to
         // `types.new_class` as its `kwds`.
-        let mut kwds: Vec<(String, Value)> = with_host(|h| match h.get(&kwargs_val) {
-            Some(PyObj::Dict(d)) => d.values().map(|(k, v)| (h.str_of(k), v.clone())).collect(),
-            _ => Vec::new(),
-        });
         if !matches!(metaclass, Value::Undef) {
-            kwds.insert(0, ("metaclass".to_string(), metaclass.clone()));
+            class_kwargs.insert(0, ("metaclass".to_string(), metaclass.clone()));
         }
-        let r = host::build_class_foreign(&name, bases, &body_func, kwds);
+        let r = host::build_class_foreign(&name, bases, &body_func, class_kwargs);
         return finish(vm, r);
     }
     let bases: Vec<String> = match resolve_mro_entries(&bases_val) {
-        Ok(v) => v,
+        Ok(Ok(names)) => names,
+        Ok(Err(bases)) => {
+            let explicit_meta = !matches!(metaclass, Value::Undef);
+            let r =
+                build_class_from_non_type(&name, bases, explicit_meta, &body_func, class_kwargs);
+            return finish(vm, r);
+        }
         Err(e) => return finish(vm, Err(e)),
     };
     // An explicit `metaclass=` that names a user class drives construction.
@@ -2490,12 +2526,6 @@ fn b_build_class(vm: &mut VM, _: u8) -> Value {
         Value::Undef => None,
         _ => with_host(|h| callable_name(h, &metaclass)),
     };
-    // The class-header keywords (minus `metaclass`), forwarded to
-    // `__init_subclass__` as `(name, value)` pairs in definition order.
-    let class_kwargs: Vec<(String, Value)> = with_host(|h| match h.get(&kwargs_val) {
-        Some(PyObj::Dict(d)) => d.values().map(|(k, v)| (h.str_of(k), v.clone())).collect(),
-        _ => Vec::new(),
-    });
     let r = host::build_class(&name, bases, &body_func, meta_name, class_kwargs);
     finish(vm, r)
 }
@@ -2877,6 +2907,10 @@ fn b_raise(vm: &mut VM, argc: u8) -> Value {
     let context = with_host(|h| h.exc.clone().unwrap_or(Value::Undef));
     match host::raise_value(&exc) {
         Ok(msg) => {
+            let cause = match exception_cause(cause, argc >= 2) {
+                Ok(c) => c,
+                Err(e) => return abort(vm, e),
+            };
             with_host(|h| {
                 if let Some(new_exc) = h.exc.clone() {
                     let ctx = match &context {
@@ -2898,6 +2932,37 @@ fn b_raise(vm: &mut VM, argc: u8) -> Value {
         }
         Err(e) => abort(vm, e),
     }
+}
+
+/// The cause of `raise E from cause`: `None`, an exception, or a class to call
+/// for one.
+fn exception_cause(cause: Value, given: bool) -> Result<Value, String> {
+    if !given || matches!(cause, Value::Undef) {
+        return Ok(cause);
+    }
+    let is_class = with_host(|h| match h.get(&cause) {
+        Some(PyObj::Class(n)) => h.class_is_exception(n),
+        Some(PyObj::Builtin(n)) => is_exception_class(n),
+        _ => false,
+    });
+    let cause = if is_class {
+        host::invoke(&cause, vec![], vec![])?
+    } else {
+        cause
+    };
+    let usable = with_host(|h| {
+        #[cfg(feature = "stdlib-ffi")]
+        if h.foreign_id(&cause).is_some() {
+            return true;
+        }
+        h.is_exception_value(&cause)
+    });
+    if !usable {
+        return Err(host::type_error(
+            "exception causes must derive from BaseException",
+        ));
+    }
+    Ok(cause)
 }
 
 fn b_reraise(vm: &mut VM, _: u8) -> Value {
@@ -3503,7 +3568,7 @@ fn b_binop(vm: &mut VM, _: u8) -> Value {
     };
     // The right operand of `fmt % arg` is a format ARGUMENT, not an operand: a
     // `str`/`int` subclass instance there keeps its own `__str__`/`__repr__`.
-    // Only a tuple (the argument list) or a mapping is looked through.
+    // Only a tuple (the argument list) is looked through.
     let b = if tag == host::binop::MOD
         && with_host(|h| {
             matches!(
@@ -3511,7 +3576,7 @@ fn b_binop(vm: &mut VM, _: u8) -> Value {
                 Some(PyObj::Str(_)) | Some(PyObj::Bytes(_)) | Some(PyObj::Bytearray(_))
             )
         })
-        && !with_host(|h| matches!(h.get(&b), Some(PyObj::Tuple(_)) | Some(PyObj::Dict(_))))
+        && !with_host(|h| matches!(h.get(&b), Some(PyObj::Tuple(_))))
     {
         b_orig
     } else {
@@ -4989,7 +5054,7 @@ const SYNTAX_ERROR_ATTRS: [&str; 9] = [
 /// is CPython's private `_metadata`). `args` itself is
 /// left as passed. pythonrs bound none of these, so `e.lineno` / `e.msg` raised
 /// `AttributeError` inside the handler that was reading them.
-fn syntax_error_init(e: &Value, args: &[Value]) -> Result<(), String> {
+pub(crate) fn syntax_error_init(e: &Value, args: &[Value]) -> Result<(), String> {
     let mut vals: [Value; 9] = std::array::from_fn(|_| Value::Undef);
     if let Some(m) = args.first() {
         vals[0] = m.clone();
@@ -5014,7 +5079,7 @@ fn syntax_error_init(e: &Value, args: &[Value]) -> Result<(), String> {
     }
     with_host(|h| {
         for (name, v) in SYNTAX_ERROR_ATTRS.iter().zip(vals) {
-            let _ = h.set_attr(e, name, v);
+            crate::excinit::set_member(h, e, name, v);
         }
     });
     Ok(())
@@ -5160,7 +5225,11 @@ pub(crate) fn name_error_attrs(class: &str) -> Option<&'static [&'static str]> {
 /// `getargs.c`'s for the `"|$OO:AttributeError"` / `"|$O:NameError"` formats,
 /// worded as /opt/homebrew/bin/python3.14 words them — the format names
 /// `NameError` for `UnboundLocalError` too.
-fn name_error_init(e: &Value, class: &str, kwargs: &[(String, Value)]) -> Result<(), String> {
+pub(crate) fn name_error_init(
+    e: &Value,
+    class: &str,
+    kwargs: &[(String, Value)],
+) -> Result<(), String> {
     let Some(attrs) = name_error_attrs(class) else {
         return Ok(());
     };
@@ -5172,7 +5241,7 @@ fn name_error_init(e: &Value, class: &str, kwargs: &[(String, Value)]) -> Result
     check_exception_kwargs(fname, attrs, kwargs)?;
     with_host(|h| {
         for attr in attrs {
-            let _ = h.set_attr(e, attr, kw_get(kwargs, attr).unwrap_or(Value::Undef));
+            crate::excinit::set_member(h, e, attr, kw_get(kwargs, attr).unwrap_or(Value::Undef));
         }
     });
     Ok(())
@@ -5220,14 +5289,18 @@ pub(crate) fn is_import_error_class(h: &host::PyHost, class: &str) -> bool {
 /// its member (one NOT passed stays unset, which reads as `None` but is left
 /// out of `repr` and `__reduce__`'s state); and `msg` is the sole positional
 /// argument, unset for any other count.
-fn import_error_init(e: &Value, args: &[Value], kwargs: &[(String, Value)]) -> Result<(), String> {
+pub(crate) fn import_error_init(
+    e: &Value,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<(), String> {
     check_exception_kwargs("ImportError", IMPORT_ERROR_KWARGS, kwargs)?;
     with_host(|h| {
         for (k, v) in kwargs {
-            let _ = h.set_attr(e, k, v.clone());
+            crate::excinit::set_member(h, e, k, v.clone());
         }
         if let [msg] = args {
-            let _ = h.set_attr(e, "msg", msg.clone());
+            crate::excinit::set_member(h, e, "msg", msg.clone());
         }
     });
     Ok(())
@@ -5292,6 +5365,10 @@ pub(crate) fn construct_builtin_exception(
     args: Vec<Value>,
     kwargs: &[(String, Value)],
 ) -> Result<Value, String> {
+    let owner = with_host(|h| crate::excinit::init_owner(&h.mro_rc(class)));
+    if !crate::excinit::parses_keywords(owner) {
+        crate::excinit::no_keywords(class, kwargs)?;
+    }
     if is_oserror_class(class) {
         return Ok(with_host(|h| {
             let parts = host::oserror_parts(h, class, args);
@@ -5332,7 +5409,11 @@ pub(crate) fn construct_builtin_exception(
 /// `Exception.__init__` with the message extended by the position — `" at
 /// position N"`, plus `" (line L, column C)"` when the pattern spans lines —
 /// so `args` is that one string.
-fn pattern_error_init(e: &Value, args: &[Value], kwargs: &[(String, Value)]) -> Result<(), String> {
+pub(crate) fn pattern_error_init(
+    e: &Value,
+    args: &[Value],
+    kwargs: &[(String, Value)],
+) -> Result<(), String> {
     let param = |i: usize, name: &str| args.get(i).cloned().or_else(|| kw_get(kwargs, name));
     let msg = param(0, "msg").ok_or_else(|| {
         host::type_error("PatternError.__init__() missing 1 required positional argument: 'msg'")
@@ -5391,9 +5472,8 @@ fn pattern_error_bind(
         }
     }
     let message = h.new_str(text);
-    if let Some(PyObj::Exception { args, .. }) = h.get_mut(e) {
-        *args = vec![message];
-    }
+    let args = h.new_tuple(vec![message]);
+    crate::excinit::set_member(h, e, "args", args);
     for (name, v) in [
         ("msg", msg),
         ("pattern", pattern),
@@ -5401,7 +5481,7 @@ fn pattern_error_bind(
         ("lineno", lineno),
         ("colno", colno),
     ] {
-        let _ = h.set_attr(e, name, v);
+        crate::excinit::set_member(h, e, name, v);
     }
     Ok(())
 }
@@ -7282,15 +7362,29 @@ pub fn call_builtin_function(
         }
         return type_new_meta(&rest[0], &rest[1], &rest[2], &winner, kwargs);
     }
-    // `object.__new__(cls, *args)` — build a bare instance of the class argument
-    // (the args beyond `cls` are consumed by `__init__`, per CPython).
+    // `BaseException_new`, under whichever exception type it was reached.
+    if let Some(exc) = name
+        .strip_suffix(".__new__")
+        .filter(|n| is_exception_class(n))
+    {
+        return match tp_new_wrapper_check(exc, &args)? {
+            NewTarget::Class(c) => crate::excinit::new_instance(&c, &args[1..], &kwargs),
+            NewTarget::Builtin(c) | NewTarget::NamedTuple(c, _) => {
+                call_named_builtin(&c, args[1..].to_vec(), Vec::new())
+            }
+        };
+    }
+    // `object.__new__(cls, *args)` — build a bare instance of the class argument.
     if name == "object.__new__" {
         #[cfg(feature = "stdlib-ffi")]
         if let Some(r) = foreign_tp_new("object", &args, &kwargs) {
             return r;
         }
         return Ok(match tp_new_wrapper_check("object", &args)? {
-            NewTarget::Class(c) => with_host(|h| h.new_instance(c, host::NameMap::default())),
+            NewTarget::Class(c) => {
+                host::object_new_check(&c, args.len() - 1, kwargs.len())?;
+                with_host(|h| h.new_instance(c, host::NameMap::default()))
+            }
             NewTarget::Builtin(_) | NewTarget::NamedTuple(..) => {
                 with_host(|h| h.new_instance("object".into(), host::NameMap::default()))
             }
@@ -8180,20 +8274,11 @@ fn call_named_builtin(
                 // A base that is not a type at all: `_PyType_CalculateMetaclass`
                 // finds its type (`NoneType`, `int`) unrelated to `type`.
                 let non_type_base = with_host(|h| match h.get(&args[1]) {
-                    Some(PyObj::Tuple(items)) => items.iter().any(|b| !match h.get(b) {
-                        Some(PyObj::Class(_) | PyObj::NamedTupleType { .. }) => true,
-                        Some(PyObj::Builtin(n)) => is_type_object_name(n),
-                        #[cfg(feature = "stdlib-ffi")]
-                        Some(PyObj::Foreign(_)) => true,
-                        _ => false,
-                    }),
+                    Some(PyObj::Tuple(items)) => items.iter().any(|b| !is_type_value(h, b)),
                     _ => false,
                 });
                 if non_type_base {
-                    return Err(host::type_error(
-                        "metaclass conflict: the metaclass of a derived class must be a \
-                         (non-strict) subclass of the metaclasses of all its bases",
-                    ));
+                    return Err(host::type_error(METACLASS_CONFLICT));
                 }
                 let base_names: Vec<String> = with_host(|h| match h.get(&args[1]) {
                     Some(PyObj::Tuple(items)) | Some(PyObj::List(items)) => items
@@ -8328,6 +8413,14 @@ fn call_named_builtin(
                 let inst = args.get(1).cloned().unwrap_or(Value::Undef);
                 (owner, inst)
             };
+            // An instance (or subclass) CPython built over the native class
+            // continues along CPython's MRO, which has classes this side lacks
+            // (`Generic` after `B` in `class C(B, Generic[T])`).
+            #[cfg(feature = "stdlib-ffi")]
+            if with_host(|h| h.foreign_id(&instance)).is_some() {
+                let cls = with_host(|h| h.class_or_builtin_type(owner));
+                return foreign_super(vec![cls, instance]);
+            }
             // `supercheck`: the second argument must be an instance of the
             // type, or a subclass of it.
             if !matches!(instance, Value::Undef) {
@@ -10324,6 +10417,7 @@ pub(crate) fn tp_new_wrapper_check(t: &str, args: &[Value]) -> Result<NewTarget,
             || (namedtuple && t == "tuple")
             || name == t
             || (name == "bool" && t == "int")
+            || (is_exception_class(&name) && exception_isa(&name, t, h))
             || (h.classes.contains_key(&name) && h.mro_of(&name).iter().any(|c| c == t));
         if !is_subtype {
             return Err(host::type_error(&format!(
@@ -14248,7 +14342,7 @@ pub fn re_pattern_method(
             // the text before it, as they do in CPython. Searching the slice
             // `text[pos..]` made `re.compile('^a').search('ba', 1)` match.
             let window = text.get(..endpos.max(pos)).unwrap_or(&text);
-            let anchored = method == "match" || method == "fullmatch";
+            let anchored = method != "search";
             let found = if method == "fullmatch" {
                 // Not "first match, then check where it ended": a lazy or
                 // alternating pattern's first match may stop short of
@@ -18258,6 +18352,10 @@ fn object_dunder(
         // `object.__init__` ignores its arguments and returns None; so do the
         // class-creation hook and the pickle state hook (a builtin carries no
         // instance state, so `__getstate__` is None rather than a dict).
+        "__init__" if is_exception_class(tn) => {
+            let owner = with_host(|h| crate::excinit::init_owner(&h.mro_rc(tn)));
+            crate::excinit::init(recv, owner, args.to_vec(), &[]).map(|()| Value::Undef)
+        }
         "__init__" | "__init_subclass__" | "__getstate__" => Ok(Value::Undef),
         // `object.__subclasshook__` is the hook `abc` overrides. The base one
         // never decides, so it is `NotImplemented` for every argument.
@@ -18607,7 +18705,8 @@ pub fn instance_object_dunder(
             Some(n) => raw_delattr(recv, &n).map(|_| Value::Undef),
             None => Err(host::type_error("attribute name must be string")),
         },
-        "__init__" | "__init_subclass__" => Ok(Value::Undef),
+        "__init__" => host::object_init_check(class, args.len()).map(|()| Value::Undef),
+        "__init_subclass__" => Ok(Value::Undef),
         "__subclasshook__" => not_implemented(),
         // `object.__getstate__()` takes no argument, so the state is not
         // `required`: an instance with no attributes gives `None`.
@@ -19950,10 +20049,16 @@ fn generator_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, S
             match host::gen_throw(recv, ge) {
                 // The generator yielded again instead of finishing → error.
                 Ok(Some(_)) => Err("RuntimeError: generator ignored GeneratorExit".to_string()),
-                Ok(None) => Ok(Value::Undef),
+                // It returned: `close()` gives its value back (`gen_close`).
+                Ok(None) => Ok(host::coro_return_value(recv)),
                 // GeneratorExit (or a clean StopIteration) propagating out is the
                 // normal, expected outcome of close(); swallow it.
-                Err(e) if e.contains("GeneratorExit") || e.contains("StopIteration") => {
+                Err(e)
+                    if matches!(
+                        e.split([':', '\n']).next(),
+                        Some("GeneratorExit" | "StopIteration")
+                    ) =>
+                {
                     with_host(|h| {
                         h.error = None;
                         h.exc = None;
@@ -20969,6 +21074,7 @@ pub fn type_new_meta(
             .or_insert(Value::Undef);
     }
     with_host(|h| h.check_mro(&base_names))?;
+    host::check_qualname(&namespace)?;
     let cls =
         with_host(|h| h.register_class_meta(&cname, base_names, namespace.clone(), metaclass));
     // Descriptor naming and PEP 487 both run inside `type.__new__` in CPython —

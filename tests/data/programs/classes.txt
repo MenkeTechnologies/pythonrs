@@ -1,0 +1,465 @@
+#== m1_glq
+def gl():
+    global gg, GC
+    def gg(): 
+        def h(): pass
+        return h
+    class GC:
+        def m(self): pass
+gl(); print(gg.__qualname__, gg().__qualname__, GC.__qualname__, GC.m.__qualname__)
+#-- expected
+gg gg.<locals>.h GC GC.m
+--err--
+rc=0
+#== m1_locfree
+def o():
+    x = 1; u = 2
+    def i():
+        y = x
+        return sorted(locals())
+    return i()
+print(o())
+#-- expected
+['x', 'y']
+--err--
+rc=0
+#== m1_clsloc
+class A:
+    print(locals())
+    q = __qualname__, __module__
+    def f(self): pass
+    class B: z = __qualname__
+print(A.q, A.B.z, '__qualname__' in A.__dict__)
+#-- expected
+{'__module__': '__main__', '__qualname__': 'A', '__firstlineno__': 1}
+('A', '__main__') A.B False
+--err--
+rc=0
+#== m1_arr
+class Arr[*Shape]: pass
+print(Arr[int, str], Arr.__parameters__, Arr.__orig_bases__)
+print(Arr[()])
+#-- expected
+__main__.Arr[int, str] (Shape,) (typing.Generic[typing.Unpack[Shape]],)
+__main__.Arr[()]
+--err--
+rc=0
+#== m1_h
+class H[**P]: f: int
+print(H[[int, str]])
+print(H[int,str], H.__parameters__)
+#-- expected
+__main__.H[[int, str]]
+__main__.H[[int, str]] (P,)
+--err--
+rc=0
+#== m1_defts
+class Df[T = int, **P = [int]]: pass
+print([p.__default__ for p in Df.__type_params__], Df[str])
+#-- expected
+[<class 'int'>, [<class 'int'>]] __main__.Df[str, [int]]
+--err--
+rc=0
+#== m1_deftb
+class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/m1_deftb.py", line 1, in <module>
+    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+  File "DIR/m1_deftb.py", line 1, in <generic parameters of Df>
+    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 1398, in __init__
+    self.__parameters__ = _collect_type_parameters(
+                          ~~~~~~~~~~~~~~~~~~~~~~~~^
+        args,
+        ^^^^^
+        enforce_default_ordering=enforce_default_ordering,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 295, in _collect_type_parameters
+    raise TypeError('Type parameter with a default'
+                    ' follows TypeVarTuple')
+TypeError: Type parameter with a default follows TypeVarTuple
+rc=1
+#== m1_subclass_plain
+import typing
+T=typing.TypeVar('T')
+class B:
+    def __init_subclass__(cls, kw=0, **k): super().__init_subclass__(**k); cls.kw=kw; print('init', cls.__name__, k)
+class C(B, typing.Generic[T], kw=1): pass
+class D(C[int], kw=2): pass
+print(C.kw, D.kw, C[int])
+class E(B): pass
+import copy; print(copy.copy(E()).kw)
+#-- expected
+init C {}
+init D {}
+1 2 __main__.C[int]
+init E {}
+0
+--err--
+rc=0
+#== m1_nest
+def outer[T](a: T):
+    y = 10
+    class In[U]:
+        z = (T, U, y)
+        def m[V](self): return T, U, V, y, a
+    def inner[W](q=y): 
+        nonlocal y
+        y += 1
+        return T, W, q, y
+    return In, inner
+In, inner = outer(5)
+print(In.z, In().m(), inner(), inner(), In.__qualname__, In.m.__qualname__, inner.__qualname__, In.__orig_bases__)
+#-- expected
+(T, U, 10) (T, U, V, 10, 5) (T, W, 10, 11) (T, W, 10, 12) outer.<locals>.In outer.<locals>.In.m outer.<locals>.inner (typing.Generic[U],)
+--err--
+rc=0
+#== m1_lstrepr
+import enum, decimal
+type S=int
+print(list[S], dict[str, decimal.Decimal], list[list[S]], tuple[S, ...])
+#-- expected
+list[__main__.S] dict[str, decimal.Decimal] list[list[__main__.S]] tuple[__main__.S, ...]
+--err--
+rc=0
+#== m1_decotb
+def bad(f): raise ValueError(f.__name__)
+def ok(f): return f
+@ok
+@bad
+@ok
+def g(
+   a): pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/m1_decotb.py", line 4, in <module>
+    @bad
+     ^^^
+  File "DIR/m1_decotb.py", line 1, in bad
+    def bad(f): raise ValueError(f.__name__)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: g
+rc=1
+#== m1_decotb2
+def bad(f): raise ValueError(f.__name__)
+@bad
+class C:
+    x = 1
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/m1_decotb2.py", line 2, in <module>
+    @bad
+     ^^^
+  File "DIR/m1_decotb2.py", line 1, in bad
+    def bad(f): raise ValueError(f.__name__)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: C
+rc=1
+#== m1_decotb3
+def bad(f): raise ValueError(f.__name__)
+@bad
+class C[T]:
+    x = 1
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/m1_decotb3.py", line 2, in <module>
+    @bad
+     ^^^
+  File "DIR/m1_decotb3.py", line 1, in bad
+    def bad(f): raise ValueError(f.__name__)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: C
+rc=1
+#== m1_decotb4
+@nope
+def f(): pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/m1_decotb4.py", line 1, in <module>
+    @nope
+     ^^^^
+NameError: name 'nope' is not defined. Did you mean: 'None'?
+rc=1
+#== m1_decorder
+def t(n):
+    print('ev', n); return lambda f: (print('ap', n), f)[1]
+def v(n): print('v', n); return object
+@t(1)
+@t(2)
+def f(a=v('d'), *, b=v('k')): pass
+@t(3)
+@t(4)
+class C(v('base'), metaclass=(v('meta'), type)[1]): print('body')
+@(lambda f: 5)
+def z(): pass
+print(z)
+#-- expected
+ev 1
+ev 2
+v d
+v k
+ap 2
+ap 1
+ev 3
+ev 4
+v base
+v meta
+body
+ap 4
+ap 3
+5
+--err--
+rc=0
+#== m1_qn
+class M(type):
+    def __new__(m, n, b, ns, **k):
+        print(sorted(ns)); return super().__new__(m, n, b, ns)
+class A(metaclass=M):
+    __qualname__ = 'Other.A'
+    x = 1
+print(A.__qualname__, A, '__qualname__' in vars(A), repr(type('T', (), {'__qualname__': 'Q.T'})))
+try:
+    class B: __qualname__ = 5
+except TypeError as e: print(e)
+try: type('X', (), {'__qualname__': 1})
+except TypeError as e: print(e)
+def f():
+    class L: q = __qualname__
+    return L.q, L.__qualname__
+print(f())
+import enum
+class E(enum.Enum):
+    A = 1
+    class In: pass
+print(E.__qualname__, E.In, [m for m in E])
+#-- expected
+['__firstlineno__', '__module__', '__qualname__', '__static_attributes__', 'x']
+Other.A <class '__main__.Other.A'> False <class '__main__.Q.T'>
+type __qualname__ must be a str, not int
+type __qualname__ must be a str, not int
+('f.<locals>.L', 'f.<locals>.L')
+E <class '__main__.E.In'> [<E.A: 1>]
+--err--
+rc=0
+#== m1_hdrkw
+kw = {'a': 1, 'metaclass': type}
+class B:
+    def __init_subclass__(cls, **k): print(k)
+class C(B, b=2, **kw): pass
+class M(type):
+    def __new__(m, n, b, ns, **k): print('M', k); return super().__new__(m, n, b, ns)
+    def __init__(c, *a, **k): print('i', k)
+class D(metaclass=M, z=1, **{'y': 2}): pass
+try:
+    class F(B, a=1, **{'a': 2}): pass
+except TypeError as e: print(e)
+try:
+    class F(B, **5): pass
+except TypeError as e: print(e)
+try:
+    class F(B, **{5: 1}): pass
+except TypeError as e: print(e)
+#-- expected
+{'b': 2, 'a': 1}
+M {'z': 1, 'y': 2}
+i {'z': 1, 'y': 2}
+__build_class__() got multiple values for keyword argument 'a'
+Value after ** must be a mapping, not int
+keywords must be strings
+--err--
+rc=0
+#== m1_locals2
+class A:
+    def m(self):
+        z = 1
+        return list(locals())
+    def n(self):
+        k = 5
+        def g(a, b=2):
+            c = k
+            yield sorted(locals())
+        return next(g(1)), sorted((lambda q: locals())(3)), [sorted(locals()) for i in range(1)]
+print(A().m(), A().n())
+import asyncio
+def mk(v):
+    async def co(): return sorted(locals()), v
+    return co
+print(asyncio.run(mk(3)()))
+def late():
+    def g(): return locals()
+    r = g()
+    val = 9
+    return r, g(), val if 0 else (lambda: val)()
+print(late())
+def ev():
+    zz = 4
+    def g(): zz; return eval('zz + 1'), vars()
+    return g()
+print(ev())
+#-- expected
+['self', 'z'] (['a', 'b', 'c', 'k'], ['q'], [['g', 'i', 'k', 'self']])
+(['v'], 3)
+({}, {}, 9)
+(5, {'zz': 4})
+--err--
+rc=0
+#== m1_badbase
+try:
+    class C(5): pass
+except TypeError as e: print(e)
+try:
+    class C('x', None): pass
+except TypeError as e: print(e)
+#-- expected
+int expected at most 2 arguments, got 3
+metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+--err--
+rc=0
+#== m2_nontype
+class M: pass
+def f(): pass
+import random, types
+for src in ["class C(f): pass","class C(M()): pass","class C(random): pass","class C(len): pass","class C('x'): pass","class C(None): pass","class C(M, f): pass","class C(f, M): pass","class C([1]): pass","class C({}): pass","class C(5, metaclass=type): pass","class C(f, k=1): pass","class C('abc', 'd'): y=1", "class C(()): pass","class C(1.5): pass", "class C(M().__init__):pass","class C(True): pass","class C(NotImplemented): pass","class C(f,'x'): pass"]:
+    try: exec(src); print(src, '->', repr(C)[:60])
+    except Exception as e: print(src, type(e).__name__, e)
+#-- expected
+class C(f): pass TypeError function() argument 'code' must be code, not str
+class C(M()): pass TypeError M() takes no arguments
+class C(random): pass TypeError module() takes at most 2 arguments (3 given)
+class C(len): pass TypeError cannot create 'builtin_function_or_method' instances
+class C('x'): pass TypeError str() argument 'encoding' must be str, not tuple
+class C(None): pass TypeError NoneType takes no arguments
+class C(M, f): pass TypeError metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+class C(f, M): pass TypeError metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+class C([1]): pass TypeError list expected at most 1 argument, got 3
+class C({}): pass TypeError dict expected at most 1 argument, got 3
+class C(5, metaclass=type): pass TypeError metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+class C(f, k=1): pass TypeError function() got an unexpected keyword argument 'k'
+class C('abc', 'd'): y=1 TypeError str() argument 'encoding' must be str, not tuple
+class C(()): pass TypeError tuple expected at most 1 argument, got 3
+class C(1.5): pass TypeError float expected at most 1 argument, got 3
+class C(M().__init__):pass TypeError cannot create 'method-wrapper' instances
+class C(True): pass TypeError bool expected at most 1 argument, got 3
+class C(NotImplemented): pass TypeError NotImplementedType takes no arguments
+class C(f,'x'): pass TypeError metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+--err--
+rc=0
+#== m3_coop
+from typing import *
+import abc
+T=TypeVar('T')
+class B:
+    def __init__(self, **k): print('B', k); super().__init__(**k); self.b=1
+    def hi(self): return 'B.hi'
+class C(B, Generic[T]):
+    def __init__(self, **k): super().__init__(**k); self.c=2
+    def hi(self): return 'C+'+super().hi()
+c=C[int]()
+print(c.b,c.c,c.hi(), c.__orig_class__)
+class X(abc.ABC):
+    def __init__(self): print('X'); super().__init__()
+    @abc.abstractmethod
+    def go(self): print('X.go')
+class Mix:
+    def go(self): print('Mix'); super().go()
+class Y(Mix, X):
+    def go(self): print('Y'); super().go()
+Y().go()
+class B2:
+    def __init_subclass__(cls, kw=0, **k): super().__init_subclass__(**k); cls.kw=kw; print('init', cls.__name__, k)
+class C2(B2, X, kw=3): pass
+print(C2.kw)
+#-- expected
+B {}
+1 2 C+B.hi __main__.C[int]
+X
+Y
+Mix
+X.go
+init C2 {}
+3
+--err--
+rc=0
+#== m4_objinit
+class M: pass
+class W:
+    def __new__(cls,*a): return object.__new__(cls)
+class V:
+    def __init__(self,*a): object.__init__(self,*a)
+class Z(W,V): pass
+m=M()
+for f in (lambda: object.__init__(m), lambda: object.__init__(m,1), lambda: m.__init__(1), lambda: m.__init__(), lambda: m.__init__(x=1), lambda: V(1), lambda: V(), lambda: W(1).__init__(3), lambda: object.__new__(M,1), lambda: object.__new__(M), lambda: object.__new__(V,1), lambda: object.__new__(W,1), lambda: M.__new__(M,2), lambda: Z(1), lambda: object.__init__(object(),1), lambda: object().__init__(3),lambda: object.__init__(3,3), lambda: super(M,m).__init__(3), lambda: object.__new__(M,x=1)):
+    try: print(type(f()).__name__)
+    except Exception as e: print(type(e).__name__, e)
+#-- expected
+NoneType
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+NoneType
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+TypeError object.__init__() takes exactly one argument (the instance to initialize)
+V
+NoneType
+TypeError M() takes no arguments
+M
+V
+TypeError object.__new__() takes exactly one argument (the type to instantiate)
+TypeError M() takes no arguments
+TypeError object.__init__() takes exactly one argument (the instance to initialize)
+TypeError object.__init__() takes exactly one argument (the instance to initialize)
+TypeError object.__init__() takes exactly one argument (the instance to initialize)
+NoneType
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+TypeError M() takes no arguments
+--err--
+rc=0
+#== m4_initdesc
+import functools
+class A:
+    __init__ = lambda self, x: setattr(self,'x',x)
+class B:
+    def _i(self, k, x): self.x=(k,x)
+    __init__ = functools.partialmethod(_i, 7)
+class C:
+    class I:
+        def __get__(self, o, t): return lambda x: o.__dict__.update(x=x*2)
+    __init__ = I()
+class D:
+    @staticmethod
+    def __init__(x): print('st', x)
+class E:
+    @classmethod
+    def __init__(cls, x): print('cm', cls, x)
+class F: __init__ = print
+print(A(1).x, B(2).x, C(3).x); D(4); E(5); F(6)
+#-- expected
+1 (7, 2) 6
+st 4
+cm <class '__main__.E'> 5
+6
+--err--
+rc=0
+#== m5_objinit2
+class M: pass
+m=M()
+i=object.__init__
+for f in (lambda: i(m,1), lambda: i(m), lambda: object.__init__(m,1), lambda: M.__init__(m,1), lambda: m.__init__(1), lambda:object.__init__()):
+    try: print(f())
+    except Exception as e: print(type(e).__name__, e)
+#-- expected
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+None
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+TypeError M.__init__() takes exactly one argument (the instance to initialize)
+TypeError descriptor '__init__' of 'object' object needs an argument
+--err--
+rc=0

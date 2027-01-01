@@ -220,6 +220,9 @@ pub struct Compiler {
     /// function `outer`, `"C."` inside class `C`. Appended with the entity name
     /// to form its qualified name (CPython's `co_qualname`).
     qual_prefix: String,
+    /// The names the scope being lowered declares `global`: a function or class
+    /// bound to one is qualified as if defined at module level.
+    scope_globals: HashSet<String>,
     /// Compile-time `SyntaxWarning`s collected while lowering (see `Program`).
     warnings: Vec<(u32, String)>,
     /// Interactive ("single") compile mode: a top-level (`fn_depth == 0`)
@@ -325,6 +328,31 @@ enum ScopeKind {
     Comprehension,
     /// A class body: names resolve dynamically and it is skipped by `nonlocal`.
     ClassBody,
+    /// The function holding a generic definition's type parameters
+    /// (`compile_generic`): a function scope, invisible to `__qualname__` and
+    /// to whether the definition stands in a class body.
+    TypeParams,
+}
+
+/// What a generic definition is stored under in the scope of its type
+/// parameters: this prefix, then its name (`compile_generic`).
+const GENERIC_PREFIX: &str = ".generic ";
+/// The tuple of type parameters, in that scope.
+const TYPE_PARAMS: &str = ".type_params";
+/// `Generic[type parameters]`, the base a generic class gets, in that scope.
+const GENERIC_BASE: &str = ".generic_base";
+
+/// The name a definition carries, without [`GENERIC_PREFIX`].
+fn defined_name(name: &str) -> &str {
+    name.strip_prefix(GENERIC_PREFIX).unwrap_or(name)
+}
+
+/// The statement `name = value`.
+fn assign_name(name: &str, value: Expr) -> Stmt {
+    Stmt::from(StmtKind::Assign {
+        targets: vec![Expr::Name(name.to_string())],
+        value,
+    })
 }
 
 impl ScopeKind {
@@ -748,12 +776,18 @@ impl Compiler {
                     self.compile_for(b, target, iter, body, orelse)?;
                 }
             }
+            StmtKind::FuncDef { type_params, .. } | StmtKind::ClassDef { type_params, .. }
+                if !type_params.is_empty() =>
+            {
+                self.compile_generic(b, s)?;
+            }
             StmtKind::FuncDef {
                 name,
                 params,
                 body,
                 decorators,
                 is_async,
+                ..
             } => {
                 self.compile_funcdef(b, name, params, body, decorators, *is_async)?;
             }
@@ -763,8 +797,12 @@ impl Compiler {
                 keywords,
                 body,
                 decorators,
+                ..
             } => {
                 self.compile_classdef(b, name, bases, keywords, body, decorators)?;
+            }
+            StmtKind::BindTypeParams { params, for_class } => {
+                self.compile_bind_type_params(b, params, *for_class)?;
             }
             StmtKind::TypeAlias {
                 name,
@@ -2336,19 +2374,229 @@ impl Compiler {
         decorators: &[Expr],
         is_async: bool,
     ) -> Result<(), String> {
+        self.emit_decorators(b, decorators)?;
         self.fn_depth += 1;
+        let (target, name) = (name, defined_name(name));
         let def_id = self.build_function_ex(name, params, body, is_async, ScopeKind::Function);
         self.fn_depth -= 1;
         let def_id = def_id?;
         self.emit_make_func(b, def_id, params)?;
-        // Apply decorators (innermost first).
-        for d in decorators.iter().rev() {
-            self.compile_expr(b, d)?; // [func, dec]
-            b.emit(Op::Swap, 0); // [dec, func]
-            b.emit(Op::CallBuiltin(ops::CALL_VALUE, 2), 0);
-        }
-        self.store_name(b, name);
+        self.apply_decorators(b, decorators);
+        self.store_name(b, target);
         Ok(())
+    }
+
+    /// Push the values of `decorators`, in source order. They are evaluated
+    /// before anything of the definition is: its defaults, its bases.
+    fn emit_decorators(&mut self, b: &mut ChunkBuilder, decorators: &[Expr]) -> Result<(), String> {
+        decorators.iter().try_for_each(|d| self.compile_expr(b, d))
+    }
+
+    /// Apply what [`Self::emit_decorators`] pushed, innermost first, to the
+    /// function or class above it on the stack.
+    fn apply_decorators(&mut self, b: &mut ChunkBuilder, decorators: &[Expr]) {
+        for d in decorators.iter().rev() {
+            let op = b.emit(Op::CallBuiltin(ops::CALL_VALUE, 2), d.span().line);
+            let prev = std::mem::replace(&mut self.node_span, d.span());
+            self.record_span(op);
+            self.node_span = prev;
+        }
+    }
+
+    /// A generic `def f[T](…)` or `class C[T](…)` (PEP 695), lowered as
+    /// CPython's `codegen_function`/`codegen_class` do: the definition is made
+    /// by a function of its own, which holds the type parameters, and that
+    /// function is called at once. Defaults are evaluated outside it and passed
+    /// in; decorators apply to what it returns.
+    ///
+    /// ```text
+    /// def <generic parameters of f>(.default0, …):
+    ///     T = <TypeVar>; .type_params = (T,)
+    ///     def f(…, x=.default0): …
+    ///     f.__type_params__ = .type_params
+    ///     return f
+    /// ```
+    ///
+    /// The inner definition is stored under a name of its own
+    /// ([`GENERIC_PREFIX`]), so `f` read in its body is the name the statement
+    /// binds outside — decorated, and declared `global` where it was.
+    fn compile_generic(&mut self, b: &mut ChunkBuilder, s: &Stmt) -> Result<(), String> {
+        let mut inner = s.clone();
+        let mut outer = Params::default();
+        let mut passed = Vec::new();
+        let (name, decorators) = match &mut inner.kind {
+            StmtKind::FuncDef {
+                name,
+                params,
+                decorators,
+                ..
+            } => {
+                let slots = params
+                    .defaults
+                    .iter_mut()
+                    .chain(params.kwonly_defaults.iter_mut().flatten());
+                for (i, default) in slots.enumerate() {
+                    let arg = format!(".default{i}");
+                    passed.push(std::mem::replace(default, Expr::Name(arg.clone())));
+                    outer.names.push(arg);
+                }
+                (name, decorators)
+            }
+            StmtKind::ClassDef {
+                name,
+                bases,
+                decorators,
+                ..
+            } => {
+                bases.push(Expr::Name(GENERIC_BASE.into()));
+                (name, decorators)
+            }
+            _ => unreachable!("only a def or a class has type parameters"),
+        };
+        let decorators = std::mem::take(decorators);
+        self.emit_decorators(b, &decorators)?;
+        let plain = name.clone();
+        *name = format!("{GENERIC_PREFIX}{plain}");
+        let made = Expr::Name(name.clone());
+        let (StmtKind::FuncDef { type_params, .. } | StmtKind::ClassDef { type_params, .. }) =
+            &mut inner.kind
+        else {
+            unreachable!("matched above")
+        };
+        let type_params = std::mem::take(type_params);
+        let for_class = matches!(inner.kind, StmtKind::ClassDef { .. });
+        let mut body = vec![Stmt::from(StmtKind::BindTypeParams {
+            params: type_params,
+            for_class,
+        })];
+        body.push(inner);
+        if !for_class {
+            body.push(Stmt::from(StmtKind::Assign {
+                targets: vec![Expr::Attribute(
+                    Box::new(made.clone()),
+                    "__type_params__".into(),
+                )],
+                value: Expr::Name(TYPE_PARAMS.into()),
+            }));
+        }
+        body.push(Stmt::from(StmtKind::Return(Some(made))));
+        self.fn_depth += 1;
+        let in_class_body = self.in_class_body;
+        let scope = format!("<generic parameters of {plain}>");
+        self.next_sees_class_scope = in_class_body;
+        let def_id =
+            self.build_function_qn(&scope, &scope, &outer, &body, false, ScopeKind::TypeParams);
+        self.fn_depth -= 1;
+        let def_id = def_id?;
+        self.functions[def_id].1.sees_class_scope = in_class_body;
+        self.emit_make_func(b, def_id, &outer)?;
+        // CPython passes the defaults as one tuple, whatever their number.
+        self.build_chunked(
+            b,
+            ops::MKLIST,
+            ops::EXTEND_LIST,
+            passed.len(),
+            1,
+            |c, b, i| c.compile_expr(b, &passed[i]),
+        )?;
+        b.emit(Op::CallBuiltin(ops::MKDICT, 0), 0);
+        b.emit(Op::CallBuiltin(ops::CALL_VALUE_EX, 3), self.cur_line);
+        self.apply_decorators(b, &decorators);
+        self.store_name(b, &plain);
+        Ok(())
+    }
+
+    /// See [`StmtKind::BindTypeParams`].
+    fn compile_bind_type_params(
+        &mut self,
+        b: &mut ChunkBuilder,
+        params: &[TypeParam],
+        for_class: bool,
+    ) -> Result<(), String> {
+        if self.in_class_body {
+            // What a function made here closes over skips the class namespace
+            // (`PyHost::env_capture_for`).
+            b.emit(Op::LoadTrue, 0);
+            self.store_name(b, crate::host::CLASS_DICT);
+        }
+        self.emit_type_param_specs(b, params)?;
+        b.emit(Op::CallBuiltin(ops::TYPE_PARAMS, 1), self.cur_line);
+        self.store_name(b, TYPE_PARAMS);
+        let names = params.iter().map(|p| Expr::Name(p.name.clone())).collect();
+        self.compile_stmts(
+            b,
+            &[Stmt::from(StmtKind::Assign {
+                targets: vec![Expr::Tuple(names)],
+                value: Expr::Name(TYPE_PARAMS.into()),
+            })],
+        )?;
+        if for_class {
+            self.compile_expr(b, &Expr::Name(TYPE_PARAMS.into()))?;
+            b.emit(Op::CallBuiltin(ops::GENERIC_BASE, 1), self.cur_line);
+            self.store_name(b, GENERIC_BASE);
+        }
+        Ok(())
+    }
+
+    /// Push the list describing `params`: `name, kind, bound, default` for
+    /// each. A bound (or constraint tuple) and a default are functions of all
+    /// the parameters, evaluated when first read, or `None`.
+    fn emit_type_param_specs(
+        &mut self,
+        b: &mut ChunkBuilder,
+        params: &[TypeParam],
+    ) -> Result<(), String> {
+        self.build_chunked(
+            b,
+            ops::MKLIST,
+            ops::EXTEND_LIST,
+            params.len(),
+            4,
+            |c, b, i| {
+                let p = &params[i];
+                c.strlit(b, &p.name);
+                let constrained = p
+                    .bound
+                    .as_ref()
+                    .is_some_and(|e| matches!(e.unspanned(), Expr::Tuple(_)));
+                let kind = match p.kind {
+                    TypeParamKind::TypeVar if constrained => 3,
+                    TypeParamKind::TypeVar => 0,
+                    TypeParamKind::TypeVarTuple => 1,
+                    TypeParamKind::ParamSpec => 2,
+                };
+                b.emit(Op::LoadInt(kind), 0);
+                for lazy in [&p.bound, &p.default] {
+                    match lazy {
+                        Some(e) => c.emit_type_evaluator(b, &p.name, params, e)?,
+                        None => {
+                            b.emit(Op::LoadUndef, 0);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Push the function of `params` that evaluates `value`, named `name`: an
+    /// annotation scope.
+    fn emit_type_evaluator(
+        &mut self,
+        b: &mut ChunkBuilder,
+        name: &str,
+        params: &[TypeParam],
+        value: &Expr,
+    ) -> Result<(), String> {
+        let fparams = Params {
+            names: params.iter().map(|p| p.name.clone()).collect(),
+            ..Params::default()
+        };
+        let body = vec![Stmt::from(StmtKind::Return(Some(value.clone())))];
+        self.fn_depth += 1;
+        let id = self.build_annotation_scope(name, &fparams, &body);
+        self.fn_depth -= 1;
+        self.emit_make_func(b, id?, &Params::default())
     }
 
     /// Emit the `MKFUNC` sequence for `def_id`: push the `__annotations__` dict
@@ -2415,6 +2663,16 @@ impl Compiler {
         Ok(())
     }
 
+    /// What an annotation compiles to: the expression itself, or under PEP 563
+    /// the string it unparses to.
+    fn annotation_value(&self, ann: &Expr) -> Expr {
+        if self.future_annotations {
+            Expr::Str(crate::unparse::expr_as_unicode(ann))
+        } else {
+            ann.clone()
+        }
+    }
+
     /// Compile the PEP 649 `__annotate__` function of the function `def_id`,
     /// the way CPython 3.14's `codegen_annotations` does:
     ///
@@ -2430,16 +2688,6 @@ impl Compiler {
     /// so an annotation that mentions `format` still reaches the enclosing scope
     /// (`def f(x: format)` annotates with the builtin) rather than the argument.
     /// The code object still reports it as `format` (`FuncDef::is_annotate`).
-    /// What an annotation compiles to: the expression itself, or under PEP 563
-    /// the string it unparses to.
-    fn annotation_value(&self, ann: &Expr) -> Expr {
-        if self.future_annotations {
-            Expr::Str(crate::unparse::expr_as_unicode(ann))
-        } else {
-            ann.clone()
-        }
-    }
-
     fn build_annotate(
         &mut self,
         def_id: usize,
@@ -2540,13 +2788,15 @@ impl Compiler {
             Some((_, outer)) if !self.in_class_body => outer,
             _ => &self.func_scopes[..],
         };
-        let bound = enclosing.iter().any(|s| s.contains(name));
-        if !bound {
-            return Err(format!(
+        match enclosing.iter().rev().find(|s| s.contains(name)) {
+            None => Err(format!(
                 "SyntaxError: no binding for nonlocal '{name}' found"
-            ));
+            )),
+            Some(scope) if scope.contains(TYPE_PARAMS) => Err(format!(
+                "SyntaxError: nonlocal binding not allowed for type parameter '{name}'"
+            )),
+            Some(_) => Ok(()),
         }
-        Ok(())
     }
 
     fn build_function_ex(
@@ -2558,6 +2808,14 @@ impl Compiler {
         kind: ScopeKind,
     ) -> Result<usize, String> {
         self.build_function_qn(name, name, params, body, is_async, kind)
+    }
+
+    /// The `__qualname__` of `name` defined at the current point.
+    fn qualify(&self, name: &str) -> String {
+        if self.scope_globals.contains(name) {
+            return name.to_string();
+        }
+        format!("{}{name}", self.qual_prefix)
     }
 
     /// As [`build_function_ex`], but `qual_name` (the entity's user-facing name)
@@ -2578,11 +2836,24 @@ impl Compiler {
         // extended prefix (`.<locals>.` for a function, `.` for a class body).
         // The statement line of the `def` (or `lambda`) being built.
         let firstlineno = self.cur_line;
-        let qualname = format!("{}{}", self.qual_prefix, qual_name);
+        let qualname = match kind {
+            ScopeKind::Comprehension => format!("{}{qual_name}", self.qual_prefix),
+            _ => self.qualify(qual_name),
+        };
         let saved_prefix = self.qual_prefix.clone();
         self.qual_prefix = match kind {
             ScopeKind::ClassBody => format!("{qualname}."),
+            // CPython names what it defines as if this scope were not there.
+            ScopeKind::TypeParams => saved_prefix.clone(),
             _ => format!("{qualname}.<locals>."),
+        };
+        let mut globals = HashSet::new();
+        for s in body {
+            collect_scope_decls_stmt(s, &mut globals, &mut HashSet::new());
+        }
+        let saved_globals = match kind {
+            ScopeKind::TypeParams => self.scope_globals.clone(),
+            _ => std::mem::replace(&mut self.scope_globals, globals),
         };
         // The scope's local names: everything assigned in the body, minus names
         // it declares `global`/`nonlocal`. Reading one before it is bound is an
@@ -2622,8 +2893,11 @@ impl Compiler {
         let is_gen_or_async = is_async || body_has_yield(body);
         // A `--dap` compile keeps every local in the environment, where the
         // debugger's `variables`/`evaluate` read the paused frame by name.
-        let slot_safe =
-            kind.is_function() && !is_gen_or_async && !self.debug && fn_slots_allowed(body);
+        let slot_safe = kind.is_function()
+            && kind != ScopeKind::TypeParams
+            && !is_gen_or_async
+            && !self.debug
+            && fn_slots_allowed(body);
         let saved_names_global =
             std::mem::replace(&mut self.names_global, slot_safe && !sees_class_scope);
         if slot_safe {
@@ -2724,11 +2998,16 @@ impl Compiler {
             ScopeKind::ClassBody => AwaitScope::Module,
             ScopeKind::Comprehension => saved_aw,
             ScopeKind::Function if is_async => AwaitScope::Async,
-            ScopeKind::Function => AwaitScope::Sync,
+            ScopeKind::Function | ScopeKind::TypeParams => AwaitScope::Sync,
         };
         self.in_comprehension = kind == ScopeKind::Comprehension;
-        self.in_class_body = kind == ScopeKind::ClassBody;
-        if self.in_class_body && body.iter().any(is_ann_assign) {
+        self.in_class_body = match kind {
+            ScopeKind::ClassBody => true,
+            // A generic method is still defined in the class.
+            ScopeKind::TypeParams => saved_icb,
+            _ => false,
+        };
+        if kind == ScopeKind::ClassBody && body.iter().any(is_ann_assign) {
             // `__annotations__ = {}` at the top of the class body.
             fb.emit(Op::CallBuiltin(ops::MKDICT, 0), 0);
             self.name_const(&mut fb, "__annotations__");
@@ -2755,6 +3034,7 @@ impl Compiler {
             self.func_scopes.pop();
         }
         self.qual_prefix = saved_prefix;
+        self.scope_globals = saved_globals;
         compiled?;
         let is_generator = body_has_yield(body);
         let def = FuncDef {
@@ -2799,9 +3079,11 @@ impl Compiler {
     ) -> Result<(), String> {
         // Class body compiles as a parameterless function that assigns members
         // into its local env; BUILD_CLASS captures that env as the namespace.
+        self.emit_decorators(b, decorators)?;
+        let (target, name) = (name, defined_name(name));
         let class_line = self.cur_line;
         let empty = Params::default();
-        let body = self.class_body_with_dunders(body, decorators, class_line);
+        let body = self.class_body_with_dunders(body, decorators, class_line, target != name);
         self.fn_depth += 1;
         let def_id = self.build_function_qn(
             &format!("<class {name}>"),
@@ -2814,72 +3096,54 @@ impl Compiler {
         self.fn_depth -= 1;
         let def_id = def_id?;
         validate_keywords(keywords)?;
-        // The explicit metaclass (`class A(metaclass=M)`), or `None` — BUILD_CLASS
-        // pops it below the other args and, if a real type, drives construction.
-        match keywords
-            .iter()
-            .find(|k| k.name.as_deref() == Some("metaclass"))
-        {
-            Some(k) => self.compile_expr(b, &k.value)?,
-            None => {
-                b.emit(Op::LoadUndef, 0);
-            }
-        }
         // The bases list is built exactly as a list display is: a `*iterable`
         // base spreads at run time and an oversized base list is chunked.
-        self.compile_expr(b, &Expr::List(bases.to_vec()))?; // [meta, bases]
-        self.name_const(b, name); // [meta, bases, name]
-        self.emit_make_func(b, def_id, &empty)?; // [meta, bases, name, bodyfunc]
-                                                 // The remaining (non-`metaclass`) class keywords become a dict passed to
-                                                 // `__init_subclass__` (`class C(P, tag="x")`). Named keywords only; a
-                                                 // `**`-spread in a class header is uncommon and left unexpanded.
-        let ckw: Vec<&Keyword> = keywords
-            .iter()
-            .filter(|k| k.name.is_some() && k.name.as_deref() != Some("metaclass"))
-            .collect();
-        self.build_chunked(b, ops::MKDICT, ops::EXTEND_DICT, ckw.len(), 2, |c, b, i| {
-            c.strlit(b, ckw[i].name.as_ref().unwrap());
-            c.compile_expr(b, &ckw[i].value)
-        })?; // [meta,bases,name,bodyfunc,kwargs]
-             // The class statement's line: `type.__new__`'s refusals (an
-             // inconsistent MRO, a duplicate base) and `__init_subclass__` raise here.
-        b.emit(Op::CallBuiltin(ops::BUILD_CLASS, 5), class_line); // -> class value
-        for d in decorators.iter().rev() {
-            self.compile_expr(b, d)?;
-            b.emit(Op::Swap, 0);
-            b.emit(Op::CallBuiltin(ops::CALL_VALUE, 2), 0);
-        }
-        self.store_name(b, name);
+        self.compile_expr(b, &Expr::List(bases.to_vec()))?; // [bases]
+        self.name_const(b, name); // [bases, name]
+        self.emit_make_func(b, def_id, &empty)?; // [bases, name, bodyfunc]
+
+        // The keywords, `metaclass` among them: BUILD_CLASS takes that one out.
+        self.compile_kw_spread(b, keywords)?; // [bases, name, bodyfunc, kwargs]
+
+        // The class statement's line: `type.__new__`'s refusals (an
+        // inconsistent MRO, a duplicate base) and `__init_subclass__` raise here.
+        b.emit(Op::CallBuiltin(ops::BUILD_CLASS, 4), class_line); // -> class value
+        self.apply_decorators(b, decorators);
+        self.store_name(b, target);
         Ok(())
     }
 
     /// A class body as CPython's `codegen_class_body` emits it: the stores of
-    /// `__firstlineno__` (the first decorator's line, else the `class` line)
-    /// and the docstring as `__doc__` open it, and `__static_attributes__` --
-    /// the sorted names stored as `self.<name>` in the functions the body
-    /// defines -- closes it. `__module__` comes first of all, seeded by
-    /// `run_class_body`.
+    /// `__firstlineno__` (the first decorator's line, else the `class` line),
+    /// the `__type_params__` of a `generic` class and the docstring as
+    /// `__doc__` open it, and `__static_attributes__` -- the sorted names
+    /// stored as `self.<name>` in the functions the body defines -- closes it.
+    /// `__module__` comes first of all, seeded by `run_class_body`.
     fn class_body_with_dunders(
         &self,
         body: &[Stmt],
         decorators: &[Expr],
         class_line: u32,
+        generic: bool,
     ) -> Vec<Stmt> {
-        let assign = |name: &str, value: Expr| {
-            Stmt::from(StmtKind::Assign {
-                targets: vec![Expr::Name(name.to_string())],
-                value,
-            })
-        };
         let first_line = decorators
             .first()
             .map(|d| d.span().line)
             .filter(|&l| l > 0)
             .unwrap_or(class_line);
         let mut out = Vec::with_capacity(body.len() + 3);
-        out.push(assign("__firstlineno__", Expr::Int(i64::from(first_line))));
+        out.push(assign_name(
+            "__firstlineno__",
+            Expr::Int(i64::from(first_line)),
+        ));
+        if generic {
+            out.push(assign_name(
+                "__type_params__",
+                Expr::Name(TYPE_PARAMS.into()),
+            ));
+        }
         if let Some(doc) = self.docstring(body) {
-            out.push(assign("__doc__", Expr::Str(doc)));
+            out.push(assign_name("__doc__", Expr::Str(doc)));
         }
         out.extend(body.iter().cloned());
         let mut attrs = Vec::new();
@@ -2887,15 +3151,15 @@ impl Compiler {
         attrs.sort();
         attrs.dedup();
         let attrs = attrs.into_iter().map(Expr::Str).collect();
-        out.push(assign("__static_attributes__", Expr::Tuple(attrs)));
+        out.push(assign_name("__static_attributes__", Expr::Tuple(attrs)));
         out
     }
 
     /// `type NAME[params] = value` (PEP 695). The value compiles into a
     /// function of the type parameters, named after the alias as CPython's
-    /// evaluate function is; `TYPE_ALIAS` builds the `TypeAliasType`, creating
-    /// one `TypeVar`/`TypeVarTuple`/`ParamSpec` per parameter, and the value is
-    /// computed by calling that function on the first `__value__` read.
+    /// evaluate function is; `TYPE_ALIAS` builds the `TypeAliasType` and its
+    /// parameters (`typeparams::alias`), and the value is computed by calling
+    /// that function on the first `__value__` read.
     fn compile_type_alias(
         &mut self,
         b: &mut ChunkBuilder,
@@ -2903,35 +3167,10 @@ impl Compiler {
         params: &[TypeParam],
         value: &Expr,
     ) -> Result<(), String> {
-        let fparams = Params {
-            names: params.iter().map(|p| p.name.clone()).collect(),
-            ..Params::default()
-        };
-        let body = vec![Stmt::from(StmtKind::Return(Some(value.clone())))];
-        self.fn_depth += 1;
-        let eval_id = self.build_annotation_scope(name, &fparams, &body);
-        self.fn_depth -= 1;
-        self.strlit(b, name); // [name]
-        self.emit_make_func(b, eval_id?, &Params::default())?; // [name, evaluate]
-                                                               // The parameters as flat `name, kind` pairs (kind: 0 TypeVar,
-                                                               // 1 TypeVarTuple, 2 ParamSpec).
-        self.build_chunked(
-            b,
-            ops::MKLIST,
-            ops::EXTEND_LIST,
-            params.len(),
-            2,
-            |c, b, i| {
-                c.strlit(b, &params[i].name);
-                let kind = match params[i].kind {
-                    TypeParamKind::TypeVar => 0,
-                    TypeParamKind::TypeVarTuple => 1,
-                    TypeParamKind::ParamSpec => 2,
-                };
-                b.emit(Op::LoadInt(kind), 0);
-                Ok(())
-            },
-        )?; // [name, evaluate, params]
+        let qualname = self.qualify(name);
+        self.strlit(b, &qualname); // [qualname]
+        self.emit_type_evaluator(b, name, params, value)?; // [qualname, evaluate]
+        self.emit_type_param_specs(b, params)?; // [qualname, evaluate, params]
         b.emit(Op::CallBuiltin(ops::TYPE_ALIAS, 3), self.cur_line);
         self.store_name(b, name);
         Ok(())
@@ -5363,6 +5602,13 @@ fn scope_freevars(params: &Params, body: &[Stmt], enclosing: &[HashSet<String>])
     fv
 }
 
+/// The names a type-parameter list's bounds and defaults read.
+fn collect_names_type_params(params: &[TypeParam], out: &mut HashSet<String>) {
+    for e in params.iter().flat_map(TypeParam::exprs) {
+        collect_names_expr(e, out);
+    }
+}
+
 /// Collect every `Name` referenced in `e`, descending into all sub-expressions
 /// and nested scopes. Over-collection (nested-scope locals) is harmless: callers
 /// filter by an enclosing-scope set those names can't be in.
@@ -5879,7 +6125,11 @@ fn collect_names_stmt(s: &Stmt, out: &mut HashSet<String>) {
     match &s.kind {
         StmtKind::Expr(e) => collect_names_expr(e, out),
         // The value runs in a nested scope that may read enclosing names.
-        StmtKind::TypeAlias { value, .. } => collect_names_expr(value, out),
+        StmtKind::TypeAlias { params, value, .. } => {
+            collect_names_expr(value, out);
+            collect_names_type_params(params, out);
+        }
+        StmtKind::BindTypeParams { params, .. } => collect_names_type_params(params, out),
         StmtKind::Assign { targets, value } => {
             for t in targets {
                 collect_names_expr(t, out);
@@ -5927,11 +6177,13 @@ fn collect_names_stmt(s: &Stmt, out: &mut HashSet<String>) {
             }
         }
         StmtKind::FuncDef {
+            type_params,
             params,
             body,
             decorators,
             ..
         } => {
+            collect_names_type_params(type_params, out);
             for d in &params.defaults {
                 collect_names_expr(d, out);
             }
@@ -5946,12 +6198,14 @@ fn collect_names_stmt(s: &Stmt, out: &mut HashSet<String>) {
             }
         }
         StmtKind::ClassDef {
+            type_params,
             bases,
             keywords,
             body,
             decorators,
             ..
         } => {
+            collect_names_type_params(type_params, out);
             for b in bases {
                 collect_names_expr(b, out);
             }
@@ -6125,6 +6379,13 @@ fn collect_bound_stmt(s: &Stmt, out: &mut HashSet<String>) {
         | StmtKind::ClassDef { name, .. }
         | StmtKind::TypeAlias { name, .. } => {
             out.insert(name.clone());
+        }
+        StmtKind::BindTypeParams { params, for_class } => {
+            out.extend(params.iter().map(|p| p.name.clone()));
+            out.insert(TYPE_PARAMS.into());
+            if *for_class {
+                out.insert(GENERIC_BASE.into());
+            }
         }
         StmtKind::Import(aliases) => {
             for a in aliases {
@@ -6680,7 +6941,7 @@ fn stmt_has_yield(s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Expr(e) => expr_has_yield(e),
         // A type alias's value is its own (lazily evaluated) scope.
-        StmtKind::TypeAlias { .. } => false,
+        StmtKind::TypeAlias { .. } | StmtKind::BindTypeParams { .. } => false,
         StmtKind::Return(e) => opt(e),
         StmtKind::Assign { targets, value } => any(targets) || expr_has_yield(value),
         StmtKind::AugAssign { target, value, .. } => {
@@ -7307,7 +7568,8 @@ fn stays_in_chunk(body: &[Stmt]) -> bool {
         | StmtKind::Nonlocal(_)
         | StmtKind::Raise { .. }
         | StmtKind::Assert { .. }
-        | StmtKind::TypeAlias { .. } => true,
+        | StmtKind::TypeAlias { .. }
+        | StmtKind::BindTypeParams { .. } => true,
     })
 }
 

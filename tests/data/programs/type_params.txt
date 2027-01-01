@@ -1,0 +1,725 @@
+#== tp_cls
+class Stack[T]:
+    def __init__(self): self.items: list[T] = []
+    def push(self, x: T) -> None: self.items.append(x)
+    def pop(self) -> T: return self.items.pop()
+s = Stack[int](); s.push(1); print(s.pop(), Stack[int], Stack.__type_params__, Stack.__parameters__, Stack.__orig_bases__, Stack.__mro__)
+print(Stack.push.__annotations__, Stack.__name__, Stack.__qualname__, Stack.push.__qualname__, Stack.__module__)
+class Sub(Stack[str]): pass
+print(Sub.__mro__, Sub.__orig_bases__, Sub.__parameters__, Sub.__type_params__)
+class Pair[K, V](Stack[K], dict): 
+    x = K
+print(Pair.__mro__, Pair.x, Pair.__parameters__, Pair[int,str].__args__)
+try: Stack[int,str]
+except TypeError as e: print(e)
+try: T
+except NameError as e: print(e)
+#-- expected
+1 __main__.Stack[int] (T,) (T,) (typing.Generic[T],) (<class '__main__.Stack'>, <class 'typing.Generic'>, <class 'object'>)
+{'x': T, 'return': None} Stack Stack Stack.push __main__
+(<class '__main__.Sub'>, <class '__main__.Stack'>, <class 'typing.Generic'>, <class 'object'>) (__main__.Stack[str],) () ()
+(<class '__main__.Pair'>, <class '__main__.Stack'>, <class 'dict'>, <class 'typing.Generic'>, <class 'object'>) K (K, V) (<class 'int'>, <class 'str'>)
+Too many arguments for <class '__main__.Stack'>; actual 2, expected 1
+name 'T' is not defined
+--err--
+rc=0
+#== tp_fn
+import typing
+def f[T, *Ts, **P](x: T, *a: *Ts, y: int = 3) -> T:
+    """doc"""
+    return x, T, y
+print(f(1), f.__type_params__, f.__annotations__, f.__name__, f.__qualname__, f.__doc__, f.__defaults__, f.__kwdefaults__)
+for p in f.__type_params__: print(type(p), p, repr(p), p.__name__, p.__module__)
+def g[T: int = bool](x: T = 5) -> list[T]: return x
+p = g.__type_params__[0]
+print(p.__bound__, p.__default__, p.__constraints__, p.has_default(), p.__infer_variance__, p.__covariant__, g(), g.__defaults__)
+def h[T: (int, str)](x: T): ...
+p = h.__type_params__[0]; print(p.__bound__, p.__constraints__, p.has_default(), p.__default__)
+print(typing.get_type_hints(g), isinstance(p, typing.TypeVar))
+#-- expected
+(1, T, 3) (T, Ts, P) {'x': T, 'a': typing.Unpack[Ts], 'y': <class 'int'>, 'return': T} f f doc None {'y': 3}
+<class 'typing.TypeVar'> T T T typing
+<class 'typing.TypeVarTuple'> Ts Ts Ts typing
+<class 'typing.ParamSpec'> P P P typing
+<class 'int'> <class 'bool'> () True True False 5 (5,)
+None (<class 'int'>, <class 'str'>) False typing.NoDefault
+{'x': T, 'return': list[T]} True
+--err--
+rc=0
+#== tp_method
+T0 = 'glob'
+class A:
+    x = 'cls'
+    def m[T](self, v: T) -> T:
+        try: return x
+        except NameError as e: return str(e), v, T, __class__
+    def n[T: x](self, v: T = x): return v, type(self).__name__
+    @staticmethod
+    def s[T](v: T): return T
+    @classmethod
+    def c[T](cls, v: T): return cls, T
+    def sup[T](self): return super().__repr__()[:9], self.__priv[T] if False else self.__p()
+    def __p[Z](self): return 'priv', Z
+print(A().m(1), A().n(), A.s(1), A.c(2), A.n.__type_params__[0].__bound__, A.m.__qualname__, A().sup())
+#-- expected
+("name 'x' is not defined", 1, T, <class '__main__.A'>) ('cls', 'A') T (<class '__main__.A'>, T) cls A.m ('<__main__', ('priv', Z))
+--err--
+rc=0
+#== tp_deco
+def d(n):
+    print('deco', n)
+    def w(f): print('apply', n, f.__name__, getattr(f,'__type_params__',None)); return f
+    return w
+def dv(): print('default'); return 7
+@d(1)
+@d(2)
+def f[T](a=dv(), *, k=dv()): return a, k
+print(f())
+@d(3)
+class C[T](metaclass=type): 
+    def r(self): return C
+print(C().r())
+def rec[T](n: int): return 1 if n < 2 else n * rec(n - 1)
+print(rec(5))
+def gen[T](*xs: T):
+    for x in xs: yield x
+print(list(gen(1,2)))
+import asyncio
+async def co[T](x: T) -> T:
+    await asyncio.sleep(0); return x
+print(asyncio.run(co(4)))
+def gl():
+    global gg, GC
+    def gg[T](): return gg, T
+    class GC[T]: pass
+gl(); print(gg()[1], gg.__qualname__, GC, GC.__qualname__)
+#-- expected
+deco 1
+deco 2
+default
+default
+apply 2 f (T,)
+apply 1 f (T,)
+(7, 7)
+deco 3
+apply 3 C (T,)
+<class '__main__.C'>
+120
+[1, 2]
+4
+T gg <class '__main__.GC'> GC
+--err--
+rc=0
+#== tp_alias
+import typing
+type L[T] = list[T] | None
+type D[K: int, V = str] = dict[K, V]
+type C[**P, R] = typing.Callable[P, R]
+type V[*Ts] = tuple[*Ts]
+type S = int | str
+type R = dict[str, R]
+print(L, L[int], L.__value__, L.__type_params__, L.__parameters__, L[int].__value__, L[int].__args__, L[int].__origin__)
+print(D.__type_params__[0].__bound__, D.__type_params__[1].__default__, D[int,str], C, C.__value__, V.__value__, V.__parameters__, S.__value__, R.__value__, R.__value__.__args__)
+print(type(L), isinstance(L, typing.TypeAliasType), L.__name__, L.__module__, hash(L)==hash(L), L==L)
+class K:
+    Z = int
+    type A = list[Z]
+    type B[T] = dict[Z, T]
+print(K.A.__value__, K.B.__value__, K.B)
+def fn():
+    q = float
+    type A[T] = tuple[q, T]
+    return A
+print(fn().__value__)
+print(typing.Optional[S], S | None, list[S])
+def lazy():
+    type Q = nope
+    try: Q.__value__
+    except NameError as e: print(e)
+lazy()
+try: type X1 = list[missing]; X1.__value__
+except NameError as e: print(e)
+#-- expected
+L __main__.L[int] list[T] | None (T,) (T,) list[T] | None (<class 'int'>,) L
+<class 'int'> <class 'str'> __main__.D[int, str] C typing.Callable[P, R] tuple[typing.Unpack[Ts]] (typing.Unpack[Ts],) int | str dict[str, __main__.R] (<class 'str'>, R)
+<class 'typing.TypeAliasType'> True L __main__ True True
+list[int] dict[int, T] K.B
+tuple[float, T]
+__main__.S | None __main__.S | None list[__main__.S]
+name 'nope' is not defined
+name 'missing' is not defined
+--err--
+rc=0
+#== tp_lazyb
+def f[T: later = alsolater](): pass
+p=f.__type_params__[0]
+try: p.__bound__
+except NameError as e: print(e)
+later=int; alsolater=str
+print(p.__bound__, p.__default__)
+class N[T: 'N']: pass
+print(N.__type_params__[0].__bound__)
+class M[T: M, U: list[T]]: pass
+print(M.__type_params__[0].__bound__, M.__type_params__[1].__bound__)
+#-- expected
+name 'later' is not defined
+<class 'int'> <class 'str'>
+N
+<class '__main__.M'> list[T]
+--err--
+rc=0
+#== tp_proto
+from typing import Protocol, runtime_checkable, NamedTuple, TypedDict, overload
+from dataclasses import dataclass, fields
+from abc import ABC, abstractmethod
+@runtime_checkable
+class Has[T](Protocol):
+    def get(self) -> T: ...
+class X:
+    def get(self): return 1
+print(isinstance(X(), Has), isinstance(1, Has), Has.__mro__, Has[int])
+@dataclass
+class Box[T]:
+    v: T
+    n: int = 0
+print(Box(1), Box[int](2, 3), Box(1)==Box(1), [f.type for f in fields(Box)], Box.__type_params__)
+class NT[T](NamedTuple):
+    a: T
+    b: int = 2
+print(NT(1), NT[int], NT.__mro__, NT._fields)
+class TD[T](TypedDict):
+    a: T
+print(TD(a=1), TD.__annotations__, TD[int])
+class Ab[T](ABC):
+    @abstractmethod
+    def q(self) -> T: ...
+try: Ab()
+except TypeError as e: print(e)
+#-- expected
+True False (<class '__main__.Has'>, <class 'typing.Protocol'>, <class 'typing.Generic'>, <class 'object'>) __main__.Has[int]
+Box(v=1, n=0) Box(v=2, n=3) True [T, <class 'int'>] (T,)
+NT(a=1, b=2) __main__.NT[int] (<class '__main__.NT'>, <class 'tuple'>, <class 'typing.Generic'>, <class 'object'>) ('a', 'b')
+{'a': 1} {'a': T} __main__.TD[int]
+Can't instantiate abstract class Ab without an implementation for abstract method 'q'
+--err--
+rc=0
+#== tp_tb2
+class C[T](undefined_base): pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tp_tb2.py", line 1, in <module>
+    class C[T](undefined_base): pass
+  File "DIR/tp_tb2.py", line 1, in <generic parameters of C>
+    class C[T](undefined_base): pass
+               ^^^^^^^^^^^^^^
+NameError: name 'undefined_base' is not defined
+rc=1
+#== tp_locals
+def f[T](a):
+    b = 2
+    return locals()
+r = f(1); print(r)
+def g[T](a): 
+    def h(): return T
+    return sorted(locals()), h()
+print(g(1))
+print(f.__code__.co_freevars, g.__code__.co_freevars, g.__code__.co_varnames, g.__code__.co_name, g.__code__.co_qualname)
+class C[T]:
+    print(sorted(locals()))
+    T2 = T
+    def q(self): return T
+print(C().q(), C.T2)
+#-- expected
+{'a': 1, 'b': 2}
+(['T', 'a', 'h'], T)
+() ('T',) ('a', 'h') g g
+['__firstlineno__', '__module__', '__qualname__', '__type_params__']
+T T
+--err--
+rc=0
+#== tp_ctx
+import contextlib, functools
+@contextlib.contextmanager
+def cm[T](x: T):
+    print('in'); yield x; print('out')
+with cm(3) as v: print(v)
+@functools.lru_cache
+def sq[T](x: T) -> T: return x*x
+print(sq(3), sq.__wrapped__.__type_params__, sq.__type_params__)
+import inspect
+def f[T: int](x: T, *a, k: list[T] = [1]) -> T: ...
+print(inspect.signature(f), inspect.get_annotations(f))
+import typing
+class T1[T]:
+    a: T
+    b: list[T]
+print(T1.__annotations__, typing.get_type_hints(T1), typing.get_args(T1[int]), typing.get_origin(T1[int]))
+#-- expected
+in
+3
+out
+9 (T,) (T,)
+(x: T, *a, k: list[T] = [1]) -> T {'x': T, 'k': list[T], 'return': T}
+{'a': T, 'b': list[T]} {'a': T, 'b': list[T]} (<class 'int'>,) <class '__main__.T1'>
+--err--
+rc=0
+#== tp_paramspec
+from typing import Callable, Concatenate
+def deco[**P, R](f: Callable[P, R]) -> Callable[P, R]:
+    def w(*a: P.args, **k: P.kwargs) -> R: return f(*a, **k)
+    return w
+@deco
+def add(a, b=2): return a+b
+print(add(1), deco.__annotations__)
+class H[**P]: f: Callable[P, int]
+print(H[[int, str]], H[int,str], H.__parameters__)
+class Arr[*Shape]: pass
+print(Arr[int, str], Arr[()], Arr.__parameters__, Arr.__orig_bases__)
+class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+print([p.__default__ for p in Df.__type_params__], Df[str])
+#-- expected
+3 {'f': typing.Callable[P, R], 'return': typing.Callable[P, R]}
+__main__.H[[int, str]] __main__.H[[int, str]] (P,)
+__main__.Arr[int, str] __main__.Arr[()] (Shape,) (typing.Generic[typing.Unpack[Shape]],)
+--err--
+Traceback (most recent call last):
+  File "DIR/tp_paramspec.py", line 12, in <module>
+    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+  File "DIR/tp_paramspec.py", line 12, in <generic parameters of Df>
+    class Df[T = int, *Ts = *tuple[int, str], **P = [int]]: pass
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 1398, in __init__
+    self.__parameters__ = _collect_type_parameters(
+                          ~~~~~~~~~~~~~~~~~~~~~~~~^
+        args,
+        ^^^^^
+        enforce_default_ordering=enforce_default_ordering,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.3/Frameworks/Python.framework/Versions/3.15/lib/python3.15/typing.py", line 295, in _collect_type_parameters
+    raise TypeError('Type parameter with a default'
+                    ' follows TypeVarTuple')
+TypeError: Type parameter with a default follows TypeVarTuple
+rc=1
+#== tp_variance
+class C[T_co, T_contra: str]: pass
+for t in C.__type_params__: print(t, t.__covariant__, t.__contravariant__, t.__infer_variance__)
+import copy, pickle
+class P[T]:
+    def __init__(s): s.v=1
+q=copy.deepcopy(P[int]()); print(q.v)
+print(pickle.loads(pickle.dumps(P())).v)
+#-- expected
+T_co False False True
+T_contra False False True
+1
+1
+--err--
+rc=0
+#== tp_match
+class Pt[T]:
+    __match_args__=('x','y')
+    def __init__(self,x:T,y:T): self.x=x;self.y=y
+match Pt(1,2):
+    case Pt(1,y=b): print('ok',b)
+T='mod'
+def f[T](): return T
+print(f(), T)
+class type_[type]: t=type
+print(type_.t)
+type = 3; print(type)
+#-- expected
+ok 2
+T mod
+type
+3
+--err--
+rc=0
+#== tpf_g0
+def f():
+  class C[T]((yield)): pass
+#-- expected
+--err--
+  File "DIR/tpf_g0.py", line 2
+    class C[T]((yield)): pass
+                ^^^^^
+SyntaxError: yield expression cannot be used within the definition of a generic
+rc=1
+#== tpf_g1
+def f[T]():
+  nonlocal T
+#-- expected
+--err--
+  File "DIR/tpf_g1.py", line 2
+    nonlocal T
+    ^^^^^^^^^^
+SyntaxError: nonlocal binding not allowed for type parameter 'T'
+rc=1
+#== tpf_g2
+class C[T]:
+  nonlocal T
+#-- expected
+--err--
+  File "DIR/tpf_g2.py", line 2
+    nonlocal T
+    ^^^^^^^^^^
+SyntaxError: nonlocal binding not allowed for type parameter 'T'
+rc=1
+#== tpf_g3
+def f[T]():
+  def g():
+    nonlocal T
+    T=1
+#-- expected
+--err--
+  File "DIR/tpf_g3.py", line 3
+    nonlocal T
+    ^^^^^^^^^^
+SyntaxError: nonlocal binding not allowed for type parameter 'T'
+rc=1
+#== tpf_g6
+type X = [y:=1 for z in w]
+#-- expected
+--err--
+  File "DIR/tpf_g6.py", line 1
+    type X = [y:=1 for z in w]
+              ^
+SyntaxError: assignment expression within a comprehension cannot be used in a type alias
+rc=1
+#== tpf_g7
+def f[T: [y:=1 for z in w]](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g7.py", line 1
+    def f[T: [y:=1 for z in w]](): pass
+              ^
+SyntaxError: assignment expression within a comprehension cannot be used in a TypeVar bound
+rc=1
+#== tpf_g8
+def f[T: (int, [y:=1 for z in w])](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g8.py", line 1
+    def f[T: (int, [y:=1 for z in w])](): pass
+                    ^
+SyntaxError: assignment expression within a comprehension cannot be used in a TypeVar bound
+rc=1
+#== tpf_g9
+def f[T: (int, (yield))](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g9.py", line 1
+    def f[T: (int, (yield))](): pass
+                    ^^^^^
+SyntaxError: yield expression cannot be used within a TypeVar constraint
+rc=1
+#== tpf_g10
+def f[T: (int, (y:=1))](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g10.py", line 1
+    def f[T: (int, (y:=1))](): pass
+                    ^^^^
+SyntaxError: named expression cannot be used within a TypeVar constraint
+rc=1
+#== tpf_g11
+def f[T=[y:=1 for z in w]](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g11.py", line 1
+    def f[T=[y:=1 for z in w]](): pass
+             ^
+SyntaxError: assignment expression within a comprehension cannot be used in a TypeVar bound
+rc=1
+#== tpf_g12
+class C[T]([y:=1 for z in w]): pass
+#-- expected
+--err--
+  File "DIR/tpf_g12.py", line 1
+    class C[T]([y:=1 for z in w]): pass
+                ^
+SyntaxError: assignment expression within a comprehension cannot be used within the definition of a generic
+rc=1
+#== tpf_g15
+x: (y:=1)
+#-- expected
+--err--
+  File "DIR/tpf_g15.py", line 1
+    x: (y:=1)
+        ^^^^
+SyntaxError: named expression cannot be used within an annotation
+rc=1
+#== tpf_g16
+x: (y:=1) = 3
+#-- expected
+--err--
+  File "DIR/tpf_g16.py", line 1
+    x: (y:=1) = 3
+        ^^^^
+SyntaxError: named expression cannot be used within an annotation
+rc=1
+#== tpf_g17
+x: (yield)
+#-- expected
+--err--
+  File "DIR/tpf_g17.py", line 1
+    x: (yield)
+        ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g18
+def f():
+  x: (yield)
+#-- expected
+--err--
+  File "DIR/tpf_g18.py", line 2
+    x: (yield)
+        ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g19
+def f():
+  x: (yield from a)
+#-- expected
+--err--
+  File "DIR/tpf_g19.py", line 2
+    x: (yield from a)
+        ^^^^^^^^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g20
+def f() -> (yield): pass
+#-- expected
+--err--
+  File "DIR/tpf_g20.py", line 1
+    def f() -> (yield): pass
+                ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g21
+async def f():
+  x: (await a) = 1
+#-- expected
+--err--
+  File "DIR/tpf_g21.py", line 2
+    x: (await a) = 1
+        ^^^^^^^
+SyntaxError: await expression cannot be used within an annotation
+rc=1
+#== tpf_g22
+async def f(x: await y): pass
+#-- expected
+--err--
+  File "DIR/tpf_g22.py", line 1
+    async def f(x: await y): pass
+                   ^^^^^^^
+SyntaxError: await expression cannot be used within an annotation
+rc=1
+#== tpf_g24
+def f(x: lambda y=(yield): 1): pass
+#-- expected
+--err--
+  File "DIR/tpf_g24.py", line 1
+    def f(x: lambda y=(yield): 1): pass
+                       ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g26
+type X = [(yield) for x in y]
+#-- expected
+--err--
+  File "DIR/tpf_g26.py", line 1
+    type X = [(yield) for x in y]
+               ^^^^^
+SyntaxError: 'yield' inside list comprehension
+rc=1
+#== tpf_g27
+type X = [x for x in (yield)]
+#-- expected
+--err--
+  File "DIR/tpf_g27.py", line 1
+    type X = [x for x in (yield)]
+                          ^^^^^
+SyntaxError: yield expression cannot be used within a type alias
+rc=1
+#== tpf_g29
+async def f():
+  x: [await x for x in y]
+#-- expected
+--err--
+  File "DIR/tpf_g29.py", line 2
+    x: [await x for x in y]
+       ^^^^^^^^^^^^^^^^^^^^
+SyntaxError: asynchronous comprehension outside of an asynchronous function
+rc=1
+#== tpf_g30
+async def f():
+  x: [x async for x in y]
+#-- expected
+--err--
+  File "DIR/tpf_g30.py", line 2
+    x: [x async for x in y]
+       ^^^^^^^^^^^^^^^^^^^^
+SyntaxError: asynchronous comprehension outside of an asynchronous function
+rc=1
+#== tpf_g32
+def f(*a: (yield), b: (x:=1), **c: (await 1)): pass
+#-- expected
+--err--
+  File "DIR/tpf_g32.py", line 1
+    def f(*a: (yield), b: (x:=1), **c: (await 1)): pass
+               ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g33
+def f[**P = (yield)](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g33.py", line 1
+    def f[**P = (yield)](): pass
+                 ^^^^^
+SyntaxError: yield expression cannot be used within a ParamSpec default
+rc=1
+#== tpf_g34
+def f[*Ts = (yield)](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g34.py", line 1
+    def f[*Ts = (yield)](): pass
+                 ^^^^^
+SyntaxError: yield expression cannot be used within a TypeVarTuple default
+rc=1
+#== tpf_g35
+def f[*Ts = *(yield)](): pass
+#-- expected
+--err--
+  File "DIR/tpf_g35.py", line 1
+    def f[*Ts = *(yield)](): pass
+                  ^^^^^
+SyntaxError: yield expression cannot be used within a TypeVarTuple default
+rc=1
+#== tpf_g36
+from __future__ import annotations
+def f(x: (yield)): pass
+#-- expected
+--err--
+  File "DIR/tpf_g36.py", line 2
+    def f(x: (yield)): pass
+              ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g37
+from __future__ import annotations
+x: (y:=1)
+#-- expected
+--err--
+  File "DIR/tpf_g37.py", line 2
+    x: (y:=1)
+        ^^^^
+SyntaxError: named expression cannot be used within an annotation
+rc=1
+#== tpf_g38
+c.d: (yield) = 1
+#-- expected
+--err--
+  File "DIR/tpf_g38.py", line 1
+    c.d: (yield) = 1
+          ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g39
+c[0]: (y:=1)
+#-- expected
+--err--
+  File "DIR/tpf_g39.py", line 1
+    c[0]: (y:=1)
+           ^^^^
+SyntaxError: named expression cannot be used within an annotation
+rc=1
+#== tpf_g41
+class A:
+  x: (y:=1)
+#-- expected
+--err--
+  File "DIR/tpf_g41.py", line 2
+    x: (y:=1)
+        ^^^^
+SyntaxError: named expression cannot be used within an annotation
+rc=1
+#== tpf_g42
+class A:
+  def f(self, x: (yield)): pass
+#-- expected
+--err--
+  File "DIR/tpf_g42.py", line 2
+    def f(self, x: (yield)): pass
+                    ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g43
+class A:
+  type X = (y:=1)
+#-- expected
+--err--
+  File "DIR/tpf_g43.py", line 2
+    type X = (y:=1)
+              ^^^^
+SyntaxError: named expression cannot be used within a type alias
+rc=1
+#== tpf_g45
+def f(x: f"{(yield)}"): pass
+#-- expected
+--err--
+  File "DIR/tpf_g45.py", line 1
+    def f(x: f"{(yield)}"): pass
+                 ^^^^^
+SyntaxError: yield expression cannot be used within an annotation
+rc=1
+#== tpf_g48
+@(x:=1)
+def f[T](): pass
+#-- expected
+--err--
+Traceback (most recent call last):
+  File "DIR/tpf_g48.py", line 1, in <module>
+    @(x:=1)
+      ^^^^
+TypeError: 'int' object is not callable
+rc=1
+#== tpf_g50
+def f[T](): nonlocal T
+#-- expected
+--err--
+  File "DIR/tpf_g50.py", line 1
+    def f[T](): nonlocal T
+                ^^^^^^^^^^
+SyntaxError: nonlocal binding not allowed for type parameter 'T'
+rc=1
+#== tpf_g52
+class C[T](x:=1): pass
+#-- expected
+--err--
+  File "DIR/tpf_g52.py", line 1
+    class C[T](x:=1): pass
+               ^^^^
+SyntaxError: named expression cannot be used within the definition of a generic
+rc=1
+#== tpf_g53
+class C[T](a=(x:=1)): pass
+#-- expected
+--err--
+  File "DIR/tpf_g53.py", line 1
+    class C[T](a=(x:=1)): pass
+                  ^^^^
+SyntaxError: named expression cannot be used within the definition of a generic
+rc=1
+#== tpf_g54
+class C[T](*(yield)): pass
+#-- expected
+--err--
+  File "DIR/tpf_g54.py", line 1
+    class C[T](*(yield)): pass
+                 ^^^^^
+SyntaxError: yield expression cannot be used within the definition of a generic
+rc=1

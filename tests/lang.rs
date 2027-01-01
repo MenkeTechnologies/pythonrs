@@ -10069,7 +10069,8 @@ fn function_annotations_are_evaluated_lazily() {
 // PEP 695 `type` aliases: a lazily evaluated `typing.TypeAliasType` whose
 // value is computed on the first `__value__` read (so it may refer to itself
 // or to a later name), with real type parameters for the generic form.
-// Expected values are CPython 3.14's.
+// Expected values are CPython 3.15's, which names an alias by its qualified
+// name, and by its module too inside another type.
 #[test]
 fn type_alias_statement_builds_a_lazy_type_alias_type() {
     let src = "log = []\n\
@@ -10098,9 +10099,10 @@ fn type_alias_statement_builds_a_lazy_type_alias_type() {
         g(src, "x"),
         "([\"name 'Undefined' is not defined\", 'Only generic type aliases are subscriptable', \
          \"'typing.TypeAliasType' object is not callable\"], 'Alias', 'Alias', list[int], \
-         '__main__', (), 'list[Rec] | int', <class 'str'>, (T, Ts, P), \
-         ['TypeVar', 'TypeVarTuple', 'ParamSpec'], 'dict[T, P]', 'G[int]', 'C[int]', \
-         'T | None', Local, <class 'int'>, <class 'float'>, 'Alias | None', \
+         '__main__', (), 'list[__main__.Rec] | int', <class 'str'>, (T, Ts, P), \
+         ['TypeVar', 'TypeVarTuple', 'ParamSpec'], 'dict[T, P]', '__main__.G[int]', \
+         '__main__.C[int]', 'T | None', f.<locals>.Local, <class 'int'>, <class 'float'>, \
+         '__main__.Alias | None', \
          'TypeAliasType', 1, 5)"
     );
 }
